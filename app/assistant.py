@@ -11,16 +11,19 @@ import logging
 import mimetypes
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
+import requests
 from dateutil.relativedelta import relativedelta
 
 from .config import Settings
 from .db import DB, from_db, to_db
 from . import timecheck
 from .line import image_msg, text_msg
+from .users import Users, Vault
 
 log = logging.getLogger("assistant")
 UTC = timezone.utc
@@ -57,7 +60,15 @@ HELP = """เบ๊จมช่วยได้ตามนี้ พิมพ์
 🧰 จัดการ
 • "วันนี้มีอะไรบ้าง" (ภาพรวมนัด+เตือน+ลิสต์) | "เลื่อนเตือนประชุมเป็นพรุ่งนี้บ่ายสอง"
 • "ยกเลิกนัดหมอฟัน" | "ลบโน้ต 3" | "ลบข้อ 2 ออกจากลิสต์ซื้อของ"
-• "สถานะ" ดูโควตาและการเชื่อมต่อ | "ปิดสรุปเช้า" / "ส่งสรุปเช้า 7 โมง" """
+• "สถานะ" ดูโควตาและการเชื่อมต่อ | "ปิดสรุปเช้า" / "ส่งสรุปเช้า 7 โมง"
+
+🔗 พิมพ์ /google เพื่อเชื่อม Google Calendar + Drive ของคุณเอง"""
+
+HELP_ADMIN = """
+
+👑 เฉพาะเจ้าของ
+• /invite สร้างรหัสเชิญเพื่อน (เพื่อนแอดบอทแล้วพิมพ์ /join รหัส)
+• /users ดูรายชื่อผู้ใช้ | /remove เลข ปิดสิทธิ์ผู้ใช้"""
 
 HELP_BUTTONS = [("วันนี้มีอะไรบ้าง", "say:วันนี้มีอะไรบ้าง"), ("ดูเช็กลิสต์", "say:ขอดูเช็กลิสต์"),
                 ("เตือนที่รออยู่", "say:มีเตือนอะไรบ้าง"), ("เปิดคลังไฟล์", "say:เปิดคลังไฟล์"),
@@ -103,16 +114,81 @@ def advance(due_local: datetime, recur: str, anchor_day: int | None = None) -> d
 
 class Assistant:
     def __init__(self, settings: Settings, db: DB, line, nlu, google=None,
-                 clock: Callable[[], datetime] | None = None):
+                 clock: Callable[[], datetime] | None = None,
+                 google_factory: Callable[[str], Any] | None = None,
+                 http_post: Callable[..., Any] | None = None):
         self.s = settings
-        self.db = db
+        self.core = db                       # ฐานข้อมูลหลัก = ข้อมูลของเจ้าของ + ตารางส่วนกลาง (ผู้ใช้ รหัสเชิญ โควตา)
+        self.users = Users(db, settings.db_path)
+        self.vault = Vault(settings.app_secret or settings.line_channel_secret)
         self.line = line
         self.nlu = nlu
-        self.google = google
+        self._owner_google = google          # Google แบบตั้งผ่าน env (ใช้กับเจ้าของ)
+        self._google_factory = google_factory  # token -> GoogleClient (สำหรับ Google ที่ผู้ใช้เชื่อมผ่านลิงก์)
+        self._gcache: dict[str, tuple[str, Any]] = {}
+        self._http_post = http_post or requests.post
         self.clock = clock or (lambda: datetime.now(UTC))
-        self._tl = threading.local()   # สถานะต่อ 1 คำสั่ง (ไว้จดว่าบอทถามกลับหรือไม่)
-        # ผู้ใช้คนเดียว: ทำทีละ event ตามลำดับที่ส่งมา (กันแข่งกันเขียน DB และกัน "เพิ่มนม" มาทีหลัง "ติ๊กข้อ 1")
+        self._tl = threading.local()   # สถานะต่อ 1 คำสั่ง: ผู้ใช้ปัจจุบัน + ว่าบอทถามกลับหรือไม่
+        # ทำทีละ event ตามลำดับที่ส่งมา (กันแข่งกันเขียน DB และกัน "เพิ่มนม" มาทีหลัง "ติ๊กข้อ 1")
         self._lock = threading.RLock()
+
+    # ------------------------------------------------------------ ผู้ใช้ปัจจุบัน (หัวใจของการแยกข้อมูล)
+    @contextmanager
+    def _as(self, uid: str | None):
+        """ทำงานในฐานะผู้ใช้คนนี้: self.db และ self.google จะชี้ไปที่ของเขาเท่านั้น"""
+        prev = getattr(self._tl, "uid", None)
+        self._tl.uid = uid
+        try:
+            yield
+        finally:
+            self._tl.uid = prev
+
+    def _row(self, uid: str | None):
+        """แถวผู้ใช้ (สร้างแถวเจ้าของให้อัตโนมัติถ้าผูกเจ้าของไว้แล้วแต่ยังไม่มีแถว)"""
+        if not uid:
+            return None
+        r = self.users.row(uid)
+        if r is None and uid == self._owner():
+            r = self.users.add(uid, "owner", "", self.now())
+        return r
+
+    def _cur_row(self):
+        return self._row(getattr(self._tl, "uid", None))
+
+    @property
+    def db(self) -> DB:
+        r = self._cur_row()
+        return self.users.db(r) if r is not None else self.core
+
+    @property
+    def google(self):
+        uid = getattr(self._tl, "uid", None)
+        r = self._row(uid) if uid else None
+        if r is not None and r["google_token"]:
+            cached = self._gcache.get(uid)
+            if cached and cached[0] == r["google_token"]:
+                return cached[1]
+            tok = self.vault.open(r["google_token"])
+            if tok and self._google_factory:
+                try:
+                    client = self._google_factory(tok)
+                except Exception:  # noqa: BLE001
+                    log.exception("สร้างตัวเชื่อม Google ไม่สำเร็จ")
+                    return None
+                self._gcache[uid] = (r["google_token"], client)
+                return client
+            return None
+        if r is None or r["role"] == "owner":
+            return self._owner_google
+        return None
+
+    @google.setter
+    def google(self, value) -> None:
+        self._owner_google = value
+        self._gcache.clear()
+
+    def _is_owner(self, uid: str | None) -> bool:
+        return bool(uid) and uid == self._owner()
 
     # ------------------------------------------------------------ เวลา
     def now(self) -> datetime:
@@ -147,42 +223,45 @@ class Assistant:
         return dt.astimezone(self.s.tz), hh is not None
 
     # ------------------------------------------------------------ โควตา push
+    # โควตา push เป็นของ LINE OA ทั้งบัญชี จึงนับรวมทุกคนที่ฐานข้อมูลหลัก
     def quota_ok(self) -> bool:
-        return self.db.push_count(self.now_local()) < self.s.monthly_push_limit
+        return self.core.push_count(self.now_local()) < self.s.monthly_push_limit
 
     def _count_push(self, n: int) -> None:
-        self.db.push_incr(self.now_local(), n)
+        self.core.push_incr(self.now_local(), n)
 
     def _owner(self) -> str | None:
-        return self.db.kv_get("owner")
+        return self.core.kv_get("owner")
 
-    def _notice(self) -> str:
-        """ข้อความแจ้งเตือนระบบ แปะท้ายคำตอบถัดไป (โควตาใกล้หมด/เตือนที่พลาด)"""
+    def _notice(self, is_owner: bool) -> str:
+        """ข้อความแจ้งเตือนระบบ แปะท้ายคำตอบถัดไป (เตือนที่พลาดเป็นของแต่ละคน, โควตาใกล้หมดแจ้งเจ้าของ)"""
         parts = []
         missed = int(self.db.kv_get("missed", "0") or 0)
         if missed:
             parts.append(f"⚠️ โควตาข้อความเดือนนี้หมด ทำให้ส่งเตือนไม่ได้ {missed} ครั้ง (รีเซ็ตต้นเดือนหน้า หรืออัปเกรดแพ็กเกจ LINE OA)")
             self.db.kv_set("missed", "0")
-        used = self.db.push_count(self.now_local())
-        key = f"warn80:{self.now_local():%Y-%m}"
-        if used >= 0.8 * self.s.monthly_push_limit and not self.db.kv_get(key):
-            parts.append(f"ℹ️ ใช้โควตาเตือนไปแล้ว {used}/{self.s.monthly_push_limit} ข้อความเดือนนี้")
-            self.db.kv_set(key, "1")
+        if is_owner:
+            used = self.core.push_count(self.now_local())
+            key = f"warn80:{self.now_local():%Y-%m}"
+            if used >= 0.8 * self.s.monthly_push_limit and not self.core.kv_get(key):
+                parts.append(f"ℹ️ ใช้โควตาเตือนไปแล้ว {used}/{self.s.monthly_push_limit} ข้อความเดือนนี้ (รวมทุกคน)")
+                self.core.kv_set(key, "1")
         return "\n".join(parts)
 
     def _reply(self, token: str | None, msgs: list[dict], user_id: str | None = None) -> None:
         if not msgs:
             return
-        owner = self._owner()
-        is_owner = bool(owner) and user_id == owner
-        if is_owner:  # ข้อมูลโควตา/เตือนที่พลาด เป็นของเจ้าของเท่านั้น
-            notice = self._notice()
+        row = self._row(user_id)
+        member_ok = bool(row is not None and row["active"])
+        if member_ok:  # คนนอกไม่เคยได้รับข้อมูลภายใน (โควตา/เตือนที่พลาด)
+            with self._as(user_id):
+                notice = self._notice(row["role"] == "owner")
             if notice and msgs[-1].get("type") == "text":
                 msgs[-1]["text"] = (msgs[-1]["text"] + "\n\n" + notice)[:4900]
         ok = self.line.reply(token, msgs) if token else False
-        if not ok and token and is_owner:  # reply token หมดอายุ -> push หาเจ้าของ (ผ่านตัวนับโควตา)
+        if not ok and token and member_ok:  # reply token หมดอายุ -> push หาผู้ใช้ที่ได้รับอนุญาต (ผ่านตัวนับโควตา)
             log.warning("reply ไม่สำเร็จ ลองส่งแบบ push แทน")
-            self.line.push(owner, msgs)
+            self.line.push(user_id, msgs)
 
     # ------------------------------------------------------------ รับ event
     def process_payload(self, payload: dict) -> None:
@@ -198,7 +277,7 @@ class Assistant:
 
     def _handle_event(self, ev: dict) -> None:
         eid = ev.get("webhookEventId")
-        if eid and not self.db.mark_seen(eid, self.now()):
+        if eid and not self.core.mark_seen(eid, self.now()):
             return
         if ev.get("deliveryContext", {}).get("isRedelivery") and not eid:
             return
@@ -207,48 +286,256 @@ class Assistant:
         typ = ev.get("type")
 
         if typ == "follow":
-            self._reply(token, [text_msg(WELCOME + "\n\n🔐 เริ่มต้น: พิมพ์ /claim ตามด้วยรหัสเจ้าของที่ตั้งไว้" if not self._owner() else WELCOME,
-                                         None if not self._owner() else HELP_BUTTONS)])
+            row = self._row(uid)
+            if not self._owner():
+                txt, btn = WELCOME + "\n\n🔐 เริ่มต้น: พิมพ์ /claim ตามด้วยรหัสเจ้าของที่ตั้งไว้", None
+            elif row is not None and row["active"]:
+                txt, btn = WELCOME, HELP_BUTTONS
+            else:
+                txt, btn = (f"สวัสดีครับ ผม{BOT_NAME} ผู้ช่วยส่วนตัวในไลน์ 🙌\n\n"
+                            "บอทนี้ใช้ได้เฉพาะคนที่เจ้าของเชิญ ถ้าคุณได้รับรหัสเชิญ พิมพ์ /join ตามด้วยรหัสได้เลยครับ"), None
+            self._reply(token, [text_msg(txt, btn)], uid)
             return
 
         gate = self._gate(uid, token, ev)
         if gate is not True:
             return
 
-        if typ == "message":
-            m = ev.get("message", {})
-            mt = m.get("type")
-            if mt == "text":
-                self._on_text(token, uid, m.get("text", "").strip())
-            elif mt in ("image", "video", "audio", "file"):
-                self._on_file(token, uid, m)
-            else:
-                self._reply(token, [text_msg("ตอนนี้ผมเข้าใจข้อความ รูป ไฟล์ และเสียงครับ")], uid)
-        elif typ == "postback":
-            self._on_postback(token, uid, ev.get("postback", {}).get("data", ""))
+        with self._as(uid):  # ตั้งแต่ตรงนี้ self.db / self.google คือของผู้ใช้คนนี้เท่านั้น
+            if typ == "message":
+                m = ev.get("message", {})
+                mt = m.get("type")
+                if mt == "text":
+                    self._on_text(token, uid, m.get("text", "").strip())
+                elif mt in ("image", "video", "audio", "file"):
+                    self._on_file(token, uid, m)
+                else:
+                    self._reply(token, [text_msg("ตอนนี้ผมเข้าใจข้อความ รูป ไฟล์ และเสียงครับ")], uid)
+            elif typ == "postback":
+                self._on_postback(token, uid, ev.get("postback", {}).get("data", ""))
 
+    # ------------------------------------------------------------ สิทธิ์เข้าใช้งาน
     def _gate(self, uid: str | None, token: str | None, ev: dict) -> bool:
-        """ผูกเจ้าของด้วยรหัส /claim; คนอื่นใช้ไม่ได้"""
+        """คนที่ได้รับอนุญาต (เจ้าของ/สมาชิกที่ถูกเชิญ) ผ่านได้; ผูกเจ้าของด้วย /claim; เข้าร่วมด้วย /join รหัสเชิญ"""
         owner = self._owner()
-        if owner:
-            if uid != owner:
-                self._reply(token, [text_msg("บอทนี้เป็นผู้ช่วยส่วนตัวของเจ้าของครับ 🙏")], uid)
-                return False
+        row = self._row(uid)
+        if row is not None and row["active"]:
             return True
-        # ยังไม่มีเจ้าของ
-        text = ev.get("message", {}).get("text", "") if ev.get("type") == "message" else ""
+        m = ev.get("message", {}) if ev.get("type") == "message" else {}
+        text = m.get("text", "") if m.get("type") == "text" else ""
         parts = text.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].lower() in ("/claim", "ลงทะเบียน"):
-            code = self.s.owner_claim_code
-            if code and hmac.compare_digest(parts[1].strip().encode(), code.encode()):
-                self.db.kv_set("owner", uid or "")
-                self._reply(token, [text_msg(f"ผูกเจ้าของเรียบร้อย ✅ จากนี้{BOT_NAME}เป็นผู้ช่วยของคุณคนเดียว\n\n" + HELP)])
-                return False  # ข้อความนี้ใช้ไปกับการลงทะเบียนแล้ว
-            self._reply(token, [text_msg("รหัสไม่ถูกต้องครับ")])
+        cmd = parts[0].lower() if parts else ""
+        if not owner:  # ยังไม่มีเจ้าของ
+            if len(parts) == 2 and cmd in ("/claim", "ลงทะเบียน") and uid:
+                code = self.s.owner_claim_code
+                if code and hmac.compare_digest(parts[1].strip().encode(), code.encode()):
+                    self.core.kv_set("owner", uid)
+                    self.users.add(uid, "owner", self._profile_name(uid), self.now())
+                    self._reply(token, [text_msg(f"ผูกเจ้าของเรียบร้อย ✅ จากนี้{BOT_NAME}เป็นผู้ช่วยของคุณ\n\n" + HELP + HELP_ADMIN)], uid)
+                    return False  # ข้อความนี้ใช้ไปกับการลงทะเบียนแล้ว
+                self._reply(token, [text_msg("รหัสไม่ถูกต้องครับ")])
+                return False
+            msg = ("ยังไม่ได้ตั้ง OWNER_CLAIM_CODE ในระบบ ให้ตั้งค่านี้ก่อนแล้วลองใหม่ครับ"
+                   if not self.s.owner_claim_code else "ยังไม่ได้ผูกเจ้าของ พิมพ์ /claim ตามด้วยรหัสเจ้าของครับ")
+            self._reply(token, [text_msg(msg)])
             return False
-        msg = ("ยังไม่ได้ตั้ง OWNER_CLAIM_CODE ในระบบ ให้ตั้งค่านี้ก่อนแล้วลองใหม่ครับ"
-               if not self.s.owner_claim_code else "ยังไม่ได้ผูกเจ้าของ พิมพ์ /claim ตามด้วยรหัสเจ้าของครับ")
-        self._reply(token, [text_msg(msg)])
+        if cmd in ("/join", "เข้าร่วม") and uid:
+            self._join(token, uid, parts[1] if len(parts) == 2 else "")
+            return False
+        self._reply(token, [text_msg("บอทนี้เป็นผู้ช่วยส่วนตัวของเจ้าของครับ 🙏\n"
+                                     "ถ้าเจ้าของเชิญคุณ พิมพ์ /join ตามด้วยรหัสเชิญได้เลย")], uid)
+        return False
+
+    def _profile_name(self, uid: str) -> str:
+        fn = getattr(self.line, "profile", None)
+        if not fn:
+            return ""
+        try:
+            return (fn(uid) or "")[:40]
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _join(self, token: str | None, uid: str, code: str) -> None:
+        now = self.now()
+        if self.users.join_blocked(uid, now):
+            self._reply(token, [text_msg("ใส่รหัสเชิญผิดหลายครั้งแล้วครับ รอสักชั่วโมงแล้วลองใหม่ หรือขอรหัสใหม่จากเจ้าของ")])
+            return
+        if len(self.users.active()) >= self.s.max_users:
+            self._reply(token, [text_msg("ตอนนี้ผู้ใช้เต็มแล้วครับ ติดต่อเจ้าของเพื่อเพิ่มที่")])
+            return
+        if not code or not self.users.use_invite(code, uid, now):
+            self.users.join_fail(uid, now)
+            self._reply(token, [text_msg("รหัสเชิญไม่ถูกต้อง หมดอายุ หรือถูกใช้ไปแล้วครับ ขอรหัสใหม่จากเจ้าของได้")])
+            return
+        self.users.join_clear(uid)
+        name = self._profile_name(uid)
+        self.users.add(uid, "member", name, now)
+        hello = f"ยินดีต้อนรับครับ{(' คุณ' + name) if name else ''} 🎉 ข้อมูลของคุณแยกจากคนอื่น ไม่มีใครเห็นของคุณ\n\n" + WELCOME
+        self._reply(token, [text_msg(hello, HELP_BUTTONS)], uid)
+        owner = self._owner()
+        if owner:  # แจ้งเจ้าของ (นับเป็น push 1 ข้อความ)
+            self.line.push(owner, [text_msg(f"👋 {name or 'มีผู้ใช้ใหม่'} เข้าร่วมเบ๊จมแล้ว")])
+
+    # ------------------------------------------------------------ คำสั่งจัดการ (ไม่ผ่าน NLU)
+    _GOOGLE_PHRASE = re.compile(r"^(ช่วย)?เชื่อม\s*(google|กูเกิล|ปฏิทิน|drive|ไดรฟ์)", re.I)
+
+    def _command(self, token: str | None, uid: str, text: str) -> bool:
+        parts = text.strip().split(None, 1)
+        head = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) == 2 else ""
+        owner = self._is_owner(uid)
+        if head in ("/invite", "/users", "/remove"):
+            if not owner:
+                self._reply(token, [text_msg("คำสั่งนี้ใช้ได้เฉพาะเจ้าของครับ")], uid)
+            elif head == "/invite":
+                self._cmd_invite(token, uid)
+            elif head == "/users":
+                self._cmd_users(token, uid)
+            else:
+                self._cmd_remove(token, uid, arg)
+            return True
+        if head == "/google" or self._GOOGLE_PHRASE.match(text.strip()):
+            self._cmd_google(token, uid, arg.lower())
+            return True
+        if head == "/claim":
+            self._reply(token, [text_msg("ระบบผูกเจ้าของไว้แล้วครับ")], uid)
+            return True
+        if head == "/join":
+            self._reply(token, [text_msg("คุณเป็นสมาชิกอยู่แล้วครับ")], uid)
+            return True
+        return False
+
+    def _cmd_invite(self, token, uid) -> None:
+        active = len(self.users.active())
+        if active >= self.s.max_users:
+            self._reply(token, [text_msg(f"ผู้ใช้เต็มแล้ว ({active}/{self.s.max_users}) ปิดสิทธิ์บางคนด้วย /remove ก่อนครับ")], uid)
+            return
+        code = self.users.new_invite(self.now(), self.s.invite_hours)
+        pretty = f"{code[:4]}-{code[4:]}"
+        self._reply(token, [text_msg(
+            f"🎟 รหัสเชิญ: {pretty}\n"
+            f"ใช้ได้ 1 คน 1 ครั้ง หมดอายุใน {self.s.invite_hours} ชั่วโมง\n\n"
+            f"วิธีใช้: ให้เพื่อนแอดบอทนี้เป็นเพื่อนใน LINE แล้วพิมพ์\n/join {pretty}\n\n"
+            "แต่ละคนมีข้อมูลแยกกัน ไม่เห็นของกันและกัน (รวมถึงของคุณด้วย) ส่งรหัสให้เฉพาะคนที่ไว้ใจ")], uid)
+
+    def _cmd_users(self, token, uid) -> None:
+        rows = self.users.active()
+        lines = [f"👥 ผู้ใช้งาน {len(rows)}/{self.s.max_users} คน"]
+        for i, r in enumerate(rows, 1):
+            who = r["name"] or ("เจ้าของ" if r["role"] == "owner" else f"สมาชิก {i}")
+            tag = " 👑" if r["role"] == "owner" else ""
+            g = "Google ✅" if (r["google_token"] or (r["role"] == "owner" and self._owner_google)) else "Google ❌"
+            lines.append(f"{i}. {who}{tag} · {g}")
+        n = self.users.active_invites(self.now())
+        if n:
+            lines.append(f"\n🎟 รหัสเชิญที่ยังไม่ถูกใช้: {n}")
+        lines.append("\nปิดสิทธิ์: /remove เลขลำดับ")
+        self._reply(token, [text_msg("\n".join(lines))], uid)
+
+    def _cmd_remove(self, token, uid, arg: str) -> None:
+        rows = self.users.active()
+        try:
+            n = int(arg)
+            target = rows[n - 1]
+            if n < 1:
+                raise IndexError
+        except (ValueError, IndexError):
+            self._reply(token, [text_msg("พิมพ์ /users ดูเลขลำดับ แล้วใช้ /remove เลขลำดับ เช่น /remove 2")], uid)
+            return
+        if target["role"] == "owner":
+            self._reply(token, [text_msg("ปิดสิทธิ์เจ้าของไม่ได้ครับ")], uid)
+            return
+        self.users.deactivate(target["line_id"])
+        self._gcache.pop(target["line_id"], None)
+        self._reply(token, [text_msg(
+            f"ปิดสิทธิ์ {target['name'] or 'ผู้ใช้นี้'} แล้ว ✅ และถอนการเชื่อม Google ของเขาออกแล้ว\n"
+            "ข้อมูลเดิมยังเก็บไว้ ถ้าเชิญกลับมาเขาจะใช้ข้อมูลเดิมต่อได้")], uid)
+
+    # ---- เชื่อม Google ของแต่ละคน ----
+    GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
+    GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
+    GOOGLE_SCOPES = ("https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/drive.file")
+
+    def _cmd_google(self, token, uid, arg: str) -> None:
+        row = self._row(uid)
+        if arg in ("off", "ยกเลิก", "ตัด"):
+            self.users.set_google(uid, "", None)
+            self._gcache.pop(uid, None)
+            self._reply(token, [text_msg("ตัดการเชื่อม Google ของคุณแล้วครับ (ถอนสิทธิ์เพิ่มเติมได้ที่ myaccount.google.com/permissions)")], uid)
+            return
+        if not self.s.google_oauth_ready:
+            self._reply(token, [text_msg("ระบบยังไม่พร้อมให้เชื่อม Google ครับ (เจ้าของต้องตั้ง GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET และ BASE_URL แบบ https ก่อน)")], uid)
+            return
+        state = self.users.new_state(uid, self.now())
+        link = f"{self.s.base_url}/g/start?s={state}"
+        already = "คุณเชื่อมไว้แล้ว ถ้าต้องการเชื่อมบัญชีใหม่ กดลิงก์ด้านล่าง\n\n" if row["google_token"] else ""
+        self._reply(token, [text_msg(
+            f"{already}🔗 เชื่อม Google Calendar + Drive ของคุณ\n"
+            f"1) กดลิงก์นี้ (ใช้ได้ 15 นาที ครั้งเดียว):\n{link}\n"
+            "2) เลือกบัญชี Google ของคุณ ถ้าขึ้นหน้า \"Google hasn't verified this app\" กด Advanced > Go to ... (unsafe) "
+            "แล้วติ๊กอนุญาตทั้งปฏิทินและไฟล์\n"
+            "บอทเห็นเฉพาะปฏิทินของคุณ และไฟล์/โฟลเดอร์ที่บอทสร้างเองใน Drive ของคุณเท่านั้น\n\n"
+            "ไม่ต้องการแล้ว พิมพ์ /google off")], uid)
+
+    def google_start(self, state: str) -> str | None:
+        """หน้า /g/start: ตรวจ state แล้วคืน URL ของ Google ให้ redirect ไป (None = ลิงก์ใช้ไม่ได้)"""
+        if not self.s.google_oauth_ready or not state or not self.users.peek_state(state, self.now()):
+            return None
+        q = {"client_id": self.s.google_client_id, "redirect_uri": f"{self.s.base_url}/g/callback",
+             "response_type": "code", "scope": " ".join(self.GOOGLE_SCOPES), "access_type": "offline",
+             "prompt": "consent", "state": state}
+        return self.GOOGLE_AUTH + "?" + urlencode(q)
+
+    def google_callback(self, code: str, state: str) -> tuple[bool, str]:
+        """หน้า /g/callback: แลก code เป็น refresh token แล้วเก็บ (เข้ารหัส) ให้ผู้ใช้ที่ตรงกับ state คืน (ok, ข้อความบนหน้าเว็บ)"""
+        with self._lock:
+            uid = self.users.pop_state(state or "", self.now())
+            if not uid or not code:
+                return False, "ลิงก์นี้หมดอายุหรือถูกใช้ไปแล้ว กลับไปที่ LINE แล้วพิมพ์ /google เพื่อขอลิงก์ใหม่"
+            try:
+                r = self._http_post(self.GOOGLE_TOKEN, data={
+                    "code": code, "client_id": self.s.google_client_id, "client_secret": self.s.google_client_secret,
+                    "redirect_uri": f"{self.s.base_url}/g/callback", "grant_type": "authorization_code"}, timeout=20)
+                data = r.json()
+            except Exception:  # noqa: BLE001
+                log.exception("แลก token กับ Google ไม่สำเร็จ")
+                return False, "คุยกับ Google ไม่สำเร็จ ลองพิมพ์ /google ใน LINE เพื่อขอลิงก์ใหม่"
+            refresh = data.get("refresh_token") if isinstance(data, dict) else None
+            granted = set(str(data.get("scope", "")).split()) if isinstance(data, dict) else set()
+            if not refresh:
+                return False, ("Google ไม่ได้ให้สิทธิ์ถาวรมา ลองไปที่ myaccount.google.com/permissions ลบสิทธิ์ของแอปนี้ "
+                               "แล้วพิมพ์ /google ใน LINE เพื่อเชื่อมใหม่")
+            if not set(self.GOOGLE_SCOPES) <= granted:
+                return False, "ต้องติ๊กอนุญาตทั้งปฏิทินและไฟล์ใน Drive ให้ครบ กลับไปพิมพ์ /google ใน LINE แล้วลองใหม่"
+            try:
+                self.users.set_google(uid, self.vault.seal(refresh), self.now())
+            except Exception:  # noqa: BLE001
+                log.exception("เก็บ token ไม่สำเร็จ")
+                return False, "ระบบเก็บค่าการเชื่อมไม่สำเร็จ แจ้งเจ้าของให้ตรวจ APP_SECRET"
+            self._gcache.pop(uid, None)
+            with self._as(uid):  # ลืมโฟลเดอร์ Drive เดิม (อาจเป็นบัญชี Google คนละบัญชี) ให้หา/สร้างใหม่
+                self.db.kv_set("drive_folder_id", "")
+            self.line.push(uid, [text_msg("เชื่อม Google สำเร็จ ✅ ลองพิมพ์ \"พรุ่งนี้มีนัดอะไรบ้าง\" หรือส่งรูปมาเก็บใน Drive ได้เลยครับ")])
+            return True, "เชื่อม Google สำเร็จแล้ว กลับไปที่ LINE ได้เลยครับ"
+
+    def _no_google(self, what: str) -> list[dict]:
+        hint = "พิมพ์ /google เพื่อเชื่อม" if self.s.google_oauth_ready else "ให้เจ้าของตั้งค่า Google ก่อน (ดูวิธีใน README)"
+        return [text_msg(f"ยังไม่ได้เชื่อม Google {what} ครับ {hint}")]
+
+    def _over_limit(self, token, uid) -> bool:
+        """จำกัดจำนวนข้อความต่อวันของสมาชิก (เจ้าของไม่จำกัด) กันค่า Claude API บานปลาย"""
+        lim = self.s.member_daily_limit
+        row = self._cur_row()
+        if lim <= 0 or row is None or row["role"] == "owner":
+            return False
+        key = f"mc:{uid}:{self.now_local():%Y-%m-%d}"
+        n = int(self.core.kv_get(key, "0") or 0)
+        if n >= lim:
+            self._reply(token, [text_msg(f"วันนี้คุณใช้ครบ {lim} ข้อความแล้วครับ พรุ่งนี้ใช้ต่อได้ หรือขอเจ้าของเพิ่มโควตา")], uid)
+            return True
+        if n == 0:
+            self.core.x("DELETE FROM kv WHERE key LIKE ? AND key != ?", (f"mc:{uid}:%", key))
+        self.core.kv_set(key, str(n + 1))
         return False
 
     # ------------------------------------------------------------ ข้อความตัวอักษร
@@ -282,6 +569,10 @@ class Assistant:
 
     def _on_text(self, token: str, uid: str, text: str) -> None:
         if not text:
+            return
+        if self._command(token, uid, text):
+            return
+        if self._over_limit(token, uid):
             return
         pend = self._pending_ask()
         ctx = self._context()
@@ -445,7 +736,7 @@ class Assistant:
                 log.exception("ลงปฏิทินไม่สำเร็จ")
                 cal_note = "⚠️ ลงปฏิทิน Google ไม่สำเร็จ (เช็กการเชื่อมต่อด้วยคำสั่ง \"สถานะ\") แต่ผมตั้งเตือนในไลน์ให้แล้ว"
         else:
-            cal_note = "⚠️ ยังไม่ได้เชื่อม Google Calendar จึงตั้งเตือนในไลน์ให้อย่างเดียว"
+            cal_note = "⚠️ ยังไม่ได้เชื่อม Google Calendar จึงตั้งเตือนในไลน์ให้อย่างเดียว" + ("" if not self.s.google_oauth_ready else " (พิมพ์ /google เพื่อเชื่อม)")
 
         # เตือนในไลน์: นัดเวลา -> ก่อนเริ่ม N นาที | นัดทั้งวัน -> 8:00 เช้าวันนั้น
         if all_day:
@@ -475,7 +766,7 @@ class Assistant:
 
     def i_list_events(self, d: dict) -> list[dict]:
         if not self.google:
-            return [text_msg("ยังไม่ได้เชื่อม Google Calendar ครับ (ดูวิธีเชื่อมใน README)")]
+            return self._no_google("Calendar")
         a = self.parse_local(d.get("range_start"))
         b = self.parse_local(d.get("range_end"))
         nl = self.now_local()
@@ -650,7 +941,7 @@ class Assistant:
 
     def _on_file(self, token: str, uid: str, m: dict) -> None:
         if not self.google:
-            self._reply(token, [text_msg("ยังไม่ได้เชื่อม Google Drive ครับ เลยเก็บไฟล์ให้ไม่ได้ (ดูวิธีเชื่อมใน README)")], uid)
+            self._reply(token, self._no_google("Drive (เลยเก็บไฟล์ให้ไม่ได้)"), uid)
             return
         try:
             data, mime = self.line.get_content(m["id"])
@@ -711,7 +1002,7 @@ class Assistant:
 
     def i_file_search(self, d: dict) -> list[dict]:
         if not self.google:
-            return [text_msg("ยังไม่ได้เชื่อม Google Drive ครับ")]
+            return self._no_google("Drive")
         kws, latest = self._file_kws(d)
         hits = self._search_files(kws)
         if latest and hits:
@@ -733,7 +1024,8 @@ class Assistant:
         head = f"📎 {r['name']}" + (f"\n🖼️ {r['caption']}" if r["caption"] else "")
         if not base:
             return [text_msg(f"{head}\n📂 เปิดใน Drive: {link}\n(ตั้ง BASE_URL เพื่อให้ส่งรูป/ไฟล์ตรงในแชทได้)")]
-        tok = self.db.make_file_token(r["id"], self.now(), self.s.file_link_hours)
+        row = self._cur_row()
+        tok = self.db.make_file_token(r["id"], self.now(), self.s.file_link_hours, prefix=(row["ukey"] + ".") if row is not None else "")
         safe = quote(r["name"].replace(" ", "_").replace("/", "_"), safe="")  # LINE ต้องการ URL ที่เป็น ASCII
         msgs: list[dict] = []
         if r["mime"] in ("image/jpeg", "image/png") and r["size"] <= 9_500_000:
@@ -743,7 +1035,7 @@ class Assistant:
 
     def i_file_library(self, d: dict) -> list[dict]:
         if not self.google:
-            return [text_msg("ยังไม่ได้เชื่อม Google Drive ครับ")]
+            return self._no_google("Drive")
         rows = self.db.q("SELECT * FROM files ORDER BY id DESC LIMIT 8")
         total = self.db.one("SELECT COUNT(*) AS n FROM files")["n"]
         folder = self.google.folder_link(self._drive_folder())
@@ -884,7 +1176,7 @@ class Assistant:
 
     def i_cancel_event(self, d: dict) -> list[dict]:
         if not self.google:
-            return [text_msg("ยังไม่ได้เชื่อม Google Calendar ครับ")]
+            return self._no_google("Calendar")
         kws = [k.strip().lower() for k in (d.get("keywords") or []) if k.strip()]
         if d.get("title"):
             kws.append(d["title"].strip().lower())
@@ -905,7 +1197,7 @@ class Assistant:
 
     def _delete_event(self, event_id: str) -> list[dict]:
         if not self.google:
-            return [text_msg("ยังไม่ได้เชื่อม Google Calendar ครับ")]
+            return self._no_google("Calendar")
         try:
             self.google.delete_event(event_id)
         except Exception:  # noqa: BLE001
@@ -932,7 +1224,7 @@ class Assistant:
 
     def i_status(self, d: dict) -> list[dict]:
         nl = self.now_local()
-        used = self.db.push_count(nl)
+        used = self.core.push_count(nl)
         pending = self.db.one("SELECT COUNT(*) AS n FROM reminders WHERE status='pending'")["n"]
         files = self.db.one("SELECT COUNT(*) AS n FROM files")["n"]
         notes = self.db.one("SELECT COUNT(*) AS n FROM notes")["n"]
@@ -951,7 +1243,8 @@ class Assistant:
         return [text_msg("\n".join(lines))]
 
     def i_help(self, d: dict) -> list[dict]:
-        return [text_msg(HELP, HELP_BUTTONS)]
+        extra = HELP_ADMIN if self._is_owner(getattr(self._tl, "uid", None)) else ""
+        return [text_msg(HELP + extra, HELP_BUTTONS)]
 
     def i_ask_clarify(self, d: dict) -> list[dict]:
         return self._clarify(d.get("reply") or "ขอรายละเอียดเพิ่มนิดนึงครับ")
@@ -1037,25 +1330,34 @@ class Assistant:
         return text_msg(body, [("เสร็จแล้ว ✅", f"done:{r['id']}"), ("เลื่อน 30 นาที", f"snooze:{r['id']}:30"),
                                ("เลื่อนพรุ่งนี้", f"snooze:{r['id']}:tomorrow")])
 
-    def _push_owner(self, msgs: list[dict]) -> str:
-        """คืน 'ok' | 'quota' | 'fail'"""
-        owner = self._owner()
-        if not owner:
+    def _push_user(self, msgs: list[dict]) -> str:
+        """ส่ง push หาผู้ใช้ปัจจุบัน คืน 'ok' | 'quota' | 'fail' (โควตา LINE นับรวมทุกคน)"""
+        uid = getattr(self._tl, "uid", None)
+        if not uid:
             return "fail"
         if not self.quota_ok():
             return "quota"
-        return "ok" if self.line.push(owner, msgs) else "fail"
+        return "ok" if self.line.push(uid, msgs) else "fail"
 
     def tick(self) -> None:
         with self._lock:
             self._tick()
 
     def _tick(self) -> None:
-        if not self._owner():
+        owner = self._owner()
+        if not owner:
             return
+        self._row(owner)  # ระบบเดิมที่มีเจ้าของอยู่แล้วแต่ยังไม่มีแถวใน users: สร้างให้ก่อนวนเตือน
         now = self.now()
         nl = now.astimezone(self.s.tz)
+        for u in self.users.active():  # ทีละคน: ข้อมูล/Google/การส่งแยกกันหมด คนหนึ่งพังไม่กระทบคนอื่น
+            try:
+                with self._as(u["line_id"]):
+                    self._tick_user(now, nl)
+            except Exception:  # noqa: BLE001
+                log.exception("tick ของผู้ใช้ %s ผิดพลาด", u["ukey"])
 
+    def _tick_user(self, now: datetime, nl: datetime) -> None:
         # 1) ถึงเวลาเตือน (แยก try ต่อแถว: แถวเดียวพังต้องไม่บล็อกเตือนอื่น)
         for r in self.db.q("SELECT * FROM reminders WHERE status='pending' AND due_at<=? ORDER BY due_at", (to_db(now),)):
             try:
@@ -1085,7 +1387,7 @@ class Assistant:
             nxt = advance(from_db(r["due_at"]).astimezone(self.s.tz), r["recur"], r["anchor_day"])
             while nxt <= nl:
                 nxt = advance(nxt, r["recur"], r["anchor_day"])
-        res = self._push_owner([self._remind_msg(r)])
+        res = self._push_user([self._remind_msg(r)])
         if res == "fail":
             log.warning("ส่งเตือน #%s ไม่สำเร็จ จะลองใหม่รอบหน้า", r["id"])
             return
@@ -1107,7 +1409,7 @@ class Assistant:
         if r["last_sent_at"] and now - from_db(r["last_sent_at"]) < gap:
             return
         n = r["nag_count"] + 1
-        res = self._push_owner([self._remind_msg(r, nag_no=n)])
+        res = self._push_user([self._remind_msg(r, nag_no=n)])
         if res == "quota":
             self.db.x("UPDATE reminders SET awaiting_ack=0 WHERE id=?", (r["id"],))
         elif res == "ok":
@@ -1127,7 +1429,7 @@ class Assistant:
         if not text:
             self.db.kv_set("summary_last", today)
             return
-        res = self._push_owner([text_msg(text)])
+        res = self._push_user([text_msg(text)])
         if res != "fail":
             self.db.kv_set("summary_last", today)
 
@@ -1168,10 +1470,19 @@ class Assistant:
     # ส่งไฟล์ผ่านลิงก์ชั่วคราว (เรียกจาก main.py)
     # ====================================================================
     def serve_file(self, token: str) -> tuple[bytes, str, str] | None:
-        r = self.db.file_for_token(token, self.now())
-        if not r or not self.google:
+        """token = ukey.random : ใช้ ukey หาฐานข้อมูลของเจ้าของไฟล์ แล้วเปิดไฟล์จากที่นั่นเท่านั้น"""
+        ukey, dot, _ = token.partition(".")
+        if not dot:
             return None
-        return self.google.download(r["drive_id"]), r["mime"] or "application/octet-stream", r["name"]
+        u = self.users.by_ukey(ukey)
+        if u is None or not u["active"]:
+            return None
+        with self._as(u["line_id"]):
+            r = self.db.file_for_token(token, self.now())
+            g = self.google
+            if not r or not g:
+                return None
+            return g.download(r["drive_id"]), r["mime"] or "application/octet-stream", r["name"]
 
     def serve_thumb(self, token: str) -> bytes | None:
         got = self.serve_file(token)

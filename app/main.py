@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .assistant import Assistant
 from .config import Settings, load_settings
@@ -51,7 +51,13 @@ def build_assistant(settings: Settings) -> Assistant:
     else:
         log.warning("ยังไม่ได้ตั้งค่า Google: ปฏิทินและคลังไฟล์จะใช้ไม่ได้")
 
-    a = Assistant(settings, db, line, nlu or _NoNLU(), google)
+    def google_factory(refresh_token: str):
+        # Google ของสมาชิก/ผู้ที่เชื่อมผ่านลิงก์: ใช้ปฏิทินหลัก (primary) ของตัวเองเสมอ
+        from .google_client import GoogleClient
+        return GoogleClient(settings.google_client_id, settings.google_client_secret,
+                            refresh_token, "primary", settings.tz_name)
+
+    a = Assistant(settings, db, line, nlu or _NoNLU(), google, google_factory=google_factory)
     a_holder["a"] = a
     line.can_push = a.quota_ok  # push ทุกทาง (รวม fallback ตอน reply ล้มเหลว) ต้องผ่านตัวนับโควตา
     return a
@@ -129,7 +135,35 @@ def create_app(assistant: Assistant | None = None, run_scheduler: bool = True) -
             raise HTTPException(status_code=404)
         return Response(data, media_type="image/jpeg")
 
+    @app.get("/g/start")
+    def google_start(s: str = ""):
+        url = app.state.assistant.google_start(s)
+        if not url:
+            return _page(False, "ลิงก์นี้หมดอายุหรือใช้ไม่ได้ กลับไปที่ LINE แล้วพิมพ์ /google เพื่อขอลิงก์ใหม่", 400)
+        return RedirectResponse(url, status_code=302)
+
+    @app.get("/g/callback")
+    def google_callback(code: str = "", state: str = "", error: str = ""):
+        a: Assistant = app.state.assistant
+        if error or not code:
+            if state:
+                a.users.pop_state(state, a.now())  # ผู้ใช้กดไม่อนุญาต: ทิ้ง state ทันที
+            return _page(False, "ไม่ได้รับอนุญาตจาก Google กลับไปที่ LINE แล้วพิมพ์ /google เพื่อลองใหม่ได้", 400)
+        ok, msg = a.google_callback(code, state)
+        return _page(ok, msg, 200 if ok else 400)
+
     return app
+
+
+def _page(ok: bool, msg: str, status: int) -> HTMLResponse:
+    import html
+    icon = "✅" if ok else "⚠️"
+    body = (f"<!doctype html><html lang='th'><head><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>เบ๊จม</title>"
+            f"<style>body{{font-family:system-ui,sans-serif;max-width:420px;margin:15vh auto;padding:0 20px;text-align:center}}"
+            f"p{{font-size:18px;line-height:1.6}}</style></head><body><div style='font-size:56px'>{icon}</div>"
+            f"<p>{html.escape(msg)}</p></body></html>")
+    return HTMLResponse(body, status_code=status, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 app = create_app()

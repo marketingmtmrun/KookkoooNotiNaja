@@ -76,6 +76,27 @@ CREATE TABLE IF NOT EXISTS file_tokens (
   file_id INTEGER NOT NULL,
   expires_at TEXT NOT NULL
 );
+-- ตารางด้านล่างใช้เฉพาะฐานข้อมูลหลัก (ของเจ้าของ) ไม่ใช้ในไฟล์ของสมาชิก
+CREATE TABLE IF NOT EXISTS users (
+  line_id TEXT PRIMARY KEY,
+  ukey TEXT NOT NULL UNIQUE,                  -- รหัสสั้นสุ่ม ใช้ตั้งชื่อไฟล์ฐานข้อมูลและนำหน้า token ลิงก์ไฟล์
+  role TEXT NOT NULL DEFAULT 'member',        -- owner | member
+  name TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
+  google_token TEXT NOT NULL DEFAULT '',      -- refresh token เข้ารหัสแล้ว
+  google_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (
+  code TEXT PRIMARY KEY,
+  expires_at TEXT NOT NULL,
+  used_by TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  line_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
 """
 
 
@@ -142,8 +163,9 @@ class DB:
             return c
 
     # ---- file tokens -----------------------------------------------------
-    def make_file_token(self, file_id: int, now: datetime, hours: int) -> str:
-        token = secrets.token_urlsafe(24)
+    def make_file_token(self, file_id: int, now: datetime, hours: int, prefix: str = "") -> str:
+        """prefix = ukey ของเจ้าของไฟล์ + '.' ให้ลิงก์สาธารณะรู้ว่าต้องไปค้นฐานข้อมูลของใคร"""
+        token = prefix + secrets.token_urlsafe(24)
         self.x("INSERT INTO file_tokens(token,file_id,expires_at) VALUES(?,?,?)",
                (token, file_id, to_db(now + timedelta(hours=hours))))
         self.x("DELETE FROM file_tokens WHERE expires_at < ?", (to_db(now),))

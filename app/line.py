@@ -7,6 +7,8 @@ import hmac
 import logging
 from typing import Any
 
+from urllib.parse import quote
+
 import requests
 
 log = logging.getLogger("line")
@@ -79,6 +81,14 @@ class LineClient:
         if ok and self.on_push:
             self.on_push(len(messages[:5]))
         return ok
+
+    def profile(self, user_id: str) -> str:
+        """ชื่อที่แสดงใน LINE ของผู้ใช้ (ว่างถ้าดึงไม่ได้)"""
+        try:
+            r = requests.get(f"{API}/profile/{quote(user_id, safe='')}", headers=self.h, timeout=self.timeout)
+            return (r.json().get("displayName") or "") if r.ok else ""
+        except (requests.RequestException, ValueError):
+            return ""
 
     def get_content(self, message_id: str) -> tuple[bytes, str]:
         r = requests.get(f"{API_DATA}/message/{message_id}/content", headers=self.h, timeout=60)

@@ -1,0 +1,99 @@
+# เชื่อม Google Calendar + Drive กับเบ๊จม (คู่มือมือใหม่)
+
+ทำ **หลังจากบอทตอบใน LINE ได้แล้ว** ใช้เวลาประมาณ 20 นาที
+Google เป็นส่วนเสริม: ถ้ายังไม่เชื่อม เบ๊จมยังเตือน/โน้ต/เช็กลิสต์ได้ตามปกติ แต่ลงปฏิทินและเก็บไฟล์ใน Drive ไม่ได้
+
+**ก่อนเริ่ม**
+- ใช้บัญชี Google **บัญชีเดียว** ตลอด คือบัญชีที่ใช้ปฏิทินกับ Drive ที่ต้องการให้เบ๊จมใช้
+- เปิดหน้าต่าง **Incognito** (Ctrl+Shift+N) แล้วล็อกอินแค่บัญชีนั้น จะไม่เจอ error 500 จากการล็อกอินหลายบัญชี
+- รอบนี้ **ไม่ต้องใช้ Python บนคอม ไม่ต้องรันสคริปต์** ทุกอย่างทำผ่านเว็บและแชทไลน์
+- ต้องตั้ง `BASE_URL` ใน Railway เป็นที่อยู่ https ของบอทก่อน
+
+---
+
+## ขั้น 1 สร้างโปรเจกต์
+1. เปิด console.cloud.google.com
+2. กดชื่อโปรเจกต์ด้านบน > **New Project** ตั้งชื่อ เช่น `bejom` > **Create**
+3. เช็กว่ามุมซ้ายบนเลือกโปรเจกต์นี้อยู่
+
+## ขั้น 2 เปิด API 2 ตัว
+ช่องค้นหาด้านบน พิมพ์ `Google Calendar API` > **Enable**
+แล้วค้นหา `Google Drive API` > **Enable**
+
+## ขั้น 3 กรอกหน้า Branding (ต้องครบ ไม่งั้นกด Publish ไม่ได้)
+1. เปิด console.cloud.google.com/auth/branding (ครั้งแรกกด **Get started** แล้วเลือก Audience = **External**)
+2. กรอก:
+   - **App name:** `bejom`
+   - **User support email:** อีเมลของคุณ
+   - **Application home page** และ **Application privacy policy link:** ลิงก์ Google Doc นโยบายความเป็นส่วนตัว (ดูวิธีทำด้านล่าง ใช้ลิงก์เดียวกันทั้งสองช่องได้)
+   - **Developer contact information:** อีเมลของคุณ
+3. กด **Save**
+
+**ทำหน้านโยบายความเป็นส่วนตัว:** เปิด docs.new วางข้อความนี้ (แก้อีเมล):
+
+```
+Bejom - Privacy Policy
+
+Bejom is a private personal assistant used only by its owner and the people the owner invites. Each user can connect their own Google Calendar to create and read events, and their own Google Drive to store and retrieve only the files that the app itself creates (drive.file scope).
+
+Data is used only to provide these features for that user. Each user's data is kept separate and is not shared with other users. It is not sold, shared with third parties, or used for advertising. Users can disconnect at any time from the bot or at myaccount.google.com/permissions.
+
+Contact: your-email@gmail.com
+```
+กด **Share** > General access เป็น **Anyone with the link** (Viewer) > **Copy link**
+
+## ขั้น 4 เผยแพร่แอป (สำคัญ)
+เปิด console.cloud.google.com/auth/audience > **Publish app** > **Confirm** สถานะต้องเป็น **In production**
+ถ้าปล่อยเป็น Testing ตัวเชื่อมจะหมดอายุทุก 7 วัน และบอทจะเลิกเห็นปฏิทินกลางคัน
+
+## ขั้น 5 สร้างรหัสเชื่อมต่อ (ชนิด Web application)
+1. เปิด console.cloud.google.com/auth/clients > **+ Create client**
+2. **Application type = Web application** (รอบนี้ต้องเป็น Web ไม่ใช่ Desktop)
+3. ช่อง **Authorized redirect URIs** กด **+ Add URI** แล้วใส่ที่อยู่บอทตามด้วย `/g/callback` เป๊ะๆ เช่น
+   ```
+   https://kookkooonotinaja-production.up.railway.app/g/callback
+   ```
+   (ต้องตรงกับ `BASE_URL` ทุกตัวอักษร ไม่มี `/` ท้าย ต้องเป็น https)
+4. กด **Create** จะเห็น **Client ID** และ **Client secret** (ดาวน์โหลด JSON เก็บไว้ได้ แต่ **ห้ามอัปโหลดขึ้น GitHub**)
+
+## ขั้น 6 ใส่ค่าใน Railway
+Railway > service ของบอท > **Variables** ใส่/แก้ 3 ตัว (ใส่เฉพาะค่า ไม่มีเครื่องหมายคำพูด ไม่มี `export`):
+
+| ชื่อ | ค่า |
+|---|---|
+| `GOOGLE_CLIENT_ID` | Client ID จากขั้น 5 |
+| `GOOGLE_CLIENT_SECRET` | Client secret จากขั้น 5 |
+| `APP_SECRET` | ข้อความสุ่มยาวๆ ที่คุณตั้งเอง (30 ตัวอักษรขึ้นไป) ใช้เข้ารหัส token Google ของทุกคน **ตั้งแล้วอย่าเปลี่ยนอีก** |
+
+ถ้ามี `GOOGLE_REFRESH_TOKEN` เก่าอยู่ ลบทิ้งได้ (ไม่ต้องใช้แล้ว) แล้วกดปุ่มม่วง **Deploy**
+ทั้งหมดเป็นความลับ ห้ามส่งในแชทหรือโพสต์ที่ไหน
+
+## ขั้น 7 เชื่อมบัญชี Google (ทำคนละครั้ง ใครอยากใช้ปฏิทิน/Drive ของตัวเอง)
+1. ในแชทเบ๊จม พิมพ์ `/google`
+2. กดลิงก์ที่บอทส่งมา (ใช้ได้ 15 นาที ครั้งเดียว) เลือกบัญชี Google ของตัวเอง
+3. ถ้ามีหน้า "Google hasn't verified this app" กด **Advanced** > **Go to ... (unsafe)** แล้วติ๊กอนุญาตทั้งปฏิทินและไฟล์ Drive **ให้ครบทั้งสองช่อง**
+4. เห็นหน้า ✅ แล้วกลับไปที่ไลน์ บอทจะส่งข้อความ "เชื่อม Google สำเร็จ"
+- ไม่ต้องการแล้ว พิมพ์ `/google off` (ถอนสิทธิ์ที่ฝั่ง Google ได้อีกทางที่ myaccount.google.com/permissions)
+- เพื่อนที่ถูกเชิญก็พิมพ์ `/google` เชื่อมบัญชีของตัวเองได้เหมือนกัน ปฏิทิน/Drive ของแต่ละคนแยกกัน
+
+## ขั้น 8 ทดสอบ
+ในแชทบอท: พิมพ์ "สถานะ" ต้องเห็นว่าเชื่อม Google แล้ว
+ลอง "นัดประชุมพรุ่งนี้บ่ายสอง" แล้วดูในปฏิทิน ส่งรูปหนึ่งรูป แล้วดูโฟลเดอร์ "เบ๊จม-คลังไฟล์" ใน Drive
+
+---
+
+## แก้ปัญหาที่เจอบ่อย
+| อาการ | สาเหตุ | วิธีแก้ |
+|---|---|---|
+| `redirect_uri_mismatch` | Redirect URI ในขั้น 5 ไม่ตรงกับ `BASE_URL` + `/g/callback` หรือ client เป็นชนิด Desktop | แก้ URI ให้ตรงเป๊ะ (ไม่มี `/` ท้าย) หรือสร้าง client ใหม่เป็น **Web application** รอ 1-5 นาทีหลังบันทึก |
+| `access_denied` / "ยังไม่ผ่านกระบวนการยืนยันตัวตน" | แอปยังเป็น Testing | **Publish app** (ขั้น 4) หรือเพิ่มอีเมลใน Test users |
+| ปุ่ม Publish app กดไม่ได้ | Branding ไม่ครบ | กรอก home page + privacy policy link (ขั้น 3) |
+| บอทตอบ "ระบบยังไม่พร้อมให้เชื่อม Google" | ยังไม่ได้ตั้ง `GOOGLE_CLIENT_ID/SECRET` หรือ `BASE_URL` ไม่ใช่ https | ตรวจตัวแปรใน Railway แล้ว Deploy |
+| หน้าเว็บขึ้น "ลิงก์หมดอายุหรือถูกใช้ไปแล้ว" | ลิงก์ใช้ได้ 15 นาที ครั้งเดียว | พิมพ์ `/google` ขอลิงก์ใหม่ |
+| หน้าเว็บขึ้น "ต้องติ๊กอนุญาตทั้งปฏิทินและไฟล์" | ติ๊กสิทธิ์ไม่ครบ | พิมพ์ `/google` แล้วติ๊กทุกช่องตอน Google ถาม |
+| Google ขึ้น 500 | ล็อกอินหลายบัญชี | ใช้ Incognito บัญชีเดียว แล้วลองใหม่ |
+| "Google ไม่ได้ให้สิทธิ์ถาวรมา" | เคยให้สิทธิ์ไว้แล้ว | ลบสิทธิ์ของแอปที่ myaccount.google.com/permissions แล้วพิมพ์ `/google` ใหม่ |
+| ปฏิทินใช้ได้ 7 วันแล้วหยุด | ยังเป็น Testing | Publish app (ขั้น 4) แล้วทุกคนพิมพ์ `/google` เชื่อมใหม่ |
+| ทุกคนต้องเชื่อม Google ใหม่หลังอัปเดต | เปลี่ยน `APP_SECRET` | ใส่ค่าเดิมกลับ หรือให้ทุกคนพิมพ์ `/google` ใหม่ |
+
+บอทใช้สิทธิ์ `drive.file` คือเห็นเฉพาะโฟลเดอร์/ไฟล์ที่บอทสร้างเอง ไม่แตะไฟล์อื่นใน Drive ของคุณ

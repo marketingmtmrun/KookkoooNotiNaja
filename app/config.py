@@ -33,10 +33,19 @@ class Settings:
     nag_interval_minutes: int = 10
     nag_max: int = 5
     file_link_hours: int = 24
+    app_secret: str = ""            # กุญแจเข้ารหัส refresh token ของผู้ใช้ (ว่าง = ใช้ LINE_CHANNEL_SECRET)
+    member_daily_limit: int = 200   # จำนวนข้อความต่อวันของสมาชิกแต่ละคน (กันค่า Claude API บานปลาย) 0 = ไม่จำกัด
+    invite_hours: int = 24
+    max_users: int = 10            # จำนวนผู้ใช้สูงสุด (รวมเจ้าของ)
 
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.tz_name)
+
+    @property
+    def google_oauth_ready(self) -> bool:
+        """ให้ผู้ใช้เชื่อม Google เองผ่านลิงก์ได้: ต้องมี client (ชนิด Web) และ BASE_URL"""
+        return bool(self.google_client_id and self.google_client_secret and self.base_url.startswith("https://"))
 
     @property
     def google_configured(self) -> bool:
@@ -64,4 +73,8 @@ def load_settings() -> Settings:
         nag_interval_minutes=_int("NAG_INTERVAL_MINUTES", 10),
         nag_max=_int("NAG_MAX", 5),
         file_link_hours=_int("FILE_LINK_HOURS", 24),
+        app_secret=e("APP_SECRET", ""),
+        member_daily_limit=_int("MEMBER_DAILY_LIMIT", 200),
+        invite_hours=_int("INVITE_HOURS", 24),
+        max_users=_int("MAX_USERS", 10),
     )
