@@ -128,6 +128,17 @@ def create_app(assistant: Assistant | None = None, run_scheduler: bool = True) -
         return Response(data, media_type=mime,
                         headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
 
+    @app.get("/e/{token}")
+    @app.get("/e/{token}/{name:path}")
+    def get_export(token: str, name: str = ""):
+        got = app.state.assistant.serve_export(token)
+        if not got:
+            raise HTTPException(status_code=404, detail="ลิงก์หมดอายุหรือไม่มีไฟล์นี้")
+        data, fname = got
+        return Response(data, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}",
+                                 "Cache-Control": "no-store"})
+
     @app.get("/t/{token}")
     def get_thumb(token: str):
         data = app.state.assistant.serve_thumb(token)

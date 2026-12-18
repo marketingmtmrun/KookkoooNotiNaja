@@ -76,6 +76,23 @@ CREATE TABLE IF NOT EXISTS file_tokens (
   file_id INTEGER NOT NULL,
   expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('expense','income')),
+  amount INTEGER NOT NULL CHECK (amount > 0),          -- สตางค์
+  category TEXT NOT NULL DEFAULT 'อื่นๆ',
+  note TEXT NOT NULL DEFAULT '',
+  occurred_on TEXT NOT NULL,                           -- วันที่ local YYYY-MM-DD
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_txn_day ON transactions(occurred_on);
+CREATE TABLE IF NOT EXISTS export_tokens (
+  token TEXT PRIMARY KEY,
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,                              -- ไม่รวมวันนี้
+  name TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
 -- ตารางด้านล่างใช้เฉพาะฐานข้อมูลหลัก (ของเจ้าของ) ไม่ใช้ในไฟล์ของสมาชิก
 CREATE TABLE IF NOT EXISTS users (
   line_id TEXT PRIMARY KEY,

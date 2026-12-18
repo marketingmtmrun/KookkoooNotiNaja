@@ -17,8 +17,11 @@ INTENTS = [
     "note_add", "note_search", "note_delete", "checklist_suggest", "checklist_remove",
     "agenda", "reschedule_reminder", "cancel_event",
     "file_search", "file_library", "file_tag",
+    "txn_add", "txn_list", "txn_summary", "txn_delete", "txn_edit", "txn_export", "budget_set",
     "daily_summary", "status", "help", "ask_clarify", "chitchat",
 ]
+
+PERIODS = ["today", "yesterday", "week", "last_week", "month", "last_month", "year", "custom"]
 
 RECURS = ["none", "daily", "weekdays", "weekly", "monthly", "yearly"]
 
@@ -51,6 +54,22 @@ TOOL = {
             "new_name": {"type": "string"},
             "enabled": {"type": "boolean", "description": "daily_summary: เปิด/ปิดสรุปเช้า"},
             "hour": {"type": "integer", "description": "daily_summary: ชั่วโมงที่ให้ส่ง 0-23"},
+            "txns": {"type": "array", "description": "txn_add: รายการรับ/จ่ายทุกรายการในข้อความ (1 รายการต่อ 1 ยอด)",
+                     "items": {"type": "object", "properties": {
+                         "kind": {"type": "string", "enum": ["expense", "income"]},
+                         "amount": {"type": "number", "description": "ยอดเป็นบาท (ตัวเลขล้วน เช่น 1500 หรือ 80.5)"},
+                         "category": {"type": "string"},
+                         "note": {"type": "string", "description": "รายละเอียดสั้นๆ เช่น ข้าวมันไก่"},
+                         "date": {"type": "string", "description": "วันที่เกิดรายการ YYYY-MM-DD (ไม่ระบุ=วันนี้)"}},
+                         "required": ["kind", "amount"]}},
+            "amount": {"type": "number", "description": "txn_edit/budget_set: ยอดเป็นบาท (ตัวเลขล้วน)"},
+            "kind": {"type": "string", "enum": ["expense", "income"], "description": "txn_edit: เปลี่ยนประเภท"},
+            "category": {"type": "string", "description": "txn_edit: หมวดใหม่"},
+            "note": {"type": "string", "description": "txn_edit: รายละเอียดใหม่"},
+            "date": {"type": "string", "description": "YYYY-MM-DD: txn_edit=วันที่ใหม่ | txn_summary/list/export=ดูเฉพาะวันนั้น"},
+            "period": {"type": "string", "enum": PERIODS, "description": "ช่วงเวลาของ txn_list/txn_summary/txn_export"},
+            "txn_ids": {"type": "array", "items": {"type": "integer"}, "description": "เลขรายการรับจ่าย (#12 = 12)"},
+            "last_txn": {"type": "boolean", "description": "หมายถึงรายการรับจ่ายล่าสุด"},
             "reply": {"type": "string", "description": "chitchat/ask_clarify: ข้อความตอบกลับ (ภาษาไทย สั้น เป็นกันเอง)"},
         },
         "required": ["intent"],
@@ -84,6 +103,17 @@ SYSTEM = """คุณคือ "สมองแปลความ" ของผ�
   ถ้าผู้ใช้หมายถึง "ไฟล์/รูปล่าสุด/ไฟล์ที่เพิ่งส่ง" ให้ปล่อย keywords ว่าง ห้ามใส่คำว่า "ล่าสุด" เป็น keyword
 - ถ้ามี "บทสนทนาก่อนหน้า" ในบริบท และข้อความใหม่เป็นคำตอบของคำถามที่บอทถามไว้ ให้รวมเป็นคำสั่งเดียวที่สมบูรณ์
 - ถามว่า "วันนี้/พรุ่งนี้มีนัดอะไร" = list_events (range_start/end ครอบคลุมทั้งช่วง) | "มีเตือนอะไรบ้าง" = list_reminders | "ยกเลิกเตือน X" = cancel_reminder (keywords)
+- รายรับรายจ่าย: ข้อความที่บอก "สิ่งที่ซื้อ/จ่าย/ได้เงิน + ยอดเงิน" เช่น "ข้าวเที่ยง 80", "กาแฟ 65 ข้าวมันไก่ 50", "ได้ค่าคอม 1,500", "จ่ายค่าไฟ 1200" = txn_add
+  ใส่ทุกยอดใน txns (1 ยอด = 1 รายการ) ถ้าไม่บอกว่าเป็นรายรับให้ถือเป็นรายจ่าย (expense) | รายรับ (income) = ได้รับ/รายได้/เงินเดือน/ค่าคอม/ขายได้/โอนเข้า/ลูกค้าจ่าย
+  ยอด: "1.5k"/"พันห้า"=1500 | "สองร้อย"=200 | "2พัน"=2000 | "80.5"=80.5 ใส่เป็นตัวเลขล้วนหน่วยบาท ห้ามเดายอดที่ไม่ได้บอก (ไม่มียอด = ask_clarify)
+  category เลือกจากรายการนี้เป็นหลัก — รายจ่าย: อาหาร (รวมเครื่องดื่ม/กาแฟ/ขนม), เดินทาง (น้ำมัน/แท็กซี่/ค่าทางด่วน), ช้อปปิ้ง, บิล/สาธารณูปโภค (ค่าไฟ/น้ำ/เน็ต/โทรศัพท์), ที่พัก (ค่าเช่า/ค่าห้อง), สุขภาพ, บันเทิง, ครอบครัว/ลูก, งาน/ธุรกิจ, อื่นๆ | รายรับ: เงินเดือน, ค่าคอม/ค่าจ้าง, ขายของ, อื่นๆ (ใช้หมวดของผู้ใช้เองได้ถ้าเขาระบุชัด)
+  note = รายละเอียดสั้นๆ ตามที่ผู้ใช้พิมพ์ | date = YYYY-MM-DD ถ้าบอกว่า เมื่อวาน/วันที่ 5/วันจันทร์ที่แล้ว (ไม่บอก = ไม่ต้องใส่)
+  ข้อความ "เตือน/ลงปฏิทิน ... จ่ายค่า..." คือ add_reminder/add_event ไม่ใช่ txn_add (เป็นการสั่งให้เตือน ไม่ใช่การบันทึกว่าจ่ายแล้ว)
+- "ดูรายการรับจ่าย/วันนี้จ่ายอะไรบ้าง" = txn_list (period) | "สรุปรายรับรายจ่าย/เดือนนี้ใช้ไปเท่าไหร่/จ่ายอะไรเยอะสุด/เหลือเท่าไหร่" = txn_summary (period; ไม่ระบุ=month)
+  คำว่า "สรุป" ที่เกี่ยวกับเงิน/รายจ่าย/ใช้จ่าย = txn_summary ไม่ใช่ agenda หรือ daily_summary
+- "ลบรายการ #12/ลบรายการล่าสุด/ลบที่จ่ายค่ากาแฟ" = txn_delete (txn_ids / last_txn=true / keywords) | "แก้ #12 เป็น 90/แก้รายการล่าสุดเป็นหมวดเดินทาง" = txn_edit (txn_ids หรือ last_txn + amount/category/note/kind/date ที่เปลี่ยน)
+- "ขอไฟล์/Excel รายรับรายจ่ายเดือนนี้" = txn_export (period) — ต่างจาก file_search ที่หาไฟล์ที่เคยส่งเข้ามา
+- "ตั้งงบเดือนนี้ 20000/งบรายจ่ายเดือนละ 15000" = budget_set (amount) | "ยกเลิกงบ" = budget_set (amount=0) | "งบตอนนี้เท่าไหร่" = budget_set (ไม่ใส่ amount)
 - "สรุปเช้า/ปิดสรุปทุกเช้า/ส่งสรุป 7 โมง" = daily_summary | "โควตา/สถานะ" = status | "ทำอะไรได้บ้าง/ช่วยด้วย" = help
 - ทักทายหรือคุยทั่วไป = chitchat พร้อม reply สั้นๆ เป็นกันเอง ไม่ยัดเยียด ไม่ใช้คำเว่อร์ (ถ้าถูกถามชื่อ ตอบว่า "เบ๊จม" ผู้ช่วยส่วนตัวในไลน์)
 - ถ้าไม่แน่ใจจริงๆ ใช้ ask_clarify และถามข้อเดียวสั้นๆ
@@ -113,6 +143,33 @@ def _int(v):
         return None
 
 
+def _num(v):
+    """ตัวเลขทศนิยม (ยอดเงิน) ทนสตริงที่มีจุลภาค/หน่วย; ไม่ใช่ตัวเลข -> None"""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        return float(str(v).replace(",", "").replace("บาท", "").strip())
+    except ValueError:
+        return None
+
+
+def _txns(v) -> list[dict]:
+    if isinstance(v, dict):
+        v = [v]
+    out = []
+    for x in (v if isinstance(v, list) else []):
+        if not isinstance(x, dict):
+            continue
+        amt = _num(x.get("amount"))
+        item = {"kind": "income" if str(x.get("kind", "")).lower() == "income" else "expense", "amount": amt,
+                "category": str(x.get("category") or "").strip(), "note": str(x.get("note") or "").strip(),
+                "date": str(x.get("date") or "").strip()}
+        out.append(item)  # amount=None ก็เก็บไว้ ให้ฝั่งบันทึกนับเป็นรายการที่ยอดไม่ชัดแล้วถามกลับ
+    return out
+
+
 def _str_list(v) -> list[str]:
     if v is None:
         return []
@@ -124,10 +181,11 @@ def _str_list(v) -> list[str]:
 def normalize(d: dict) -> dict:
     """กันกรณี Claude ส่งชนิดข้อมูลเพี้ยน (เช่น "true" เป็นข้อความ, เลขเป็นสตริง, ลิสต์เป็นสตริงเดี่ยว)"""
     out = dict(d)
-    for k in ("title", "when", "end", "location", "list_name", "text", "new_name", "reply", "range_start", "range_end"):
+    for k in ("title", "when", "end", "location", "list_name", "text", "new_name", "reply", "range_start", "range_end",
+              "category", "note", "date"):
         if k in out and out[k] is not None:
             out[k] = str(out[k]).strip()
-    for k in ("must_not_miss", "all_day", "done", "enabled"):
+    for k in ("must_not_miss", "all_day", "done", "enabled", "last_txn"):
         if k in out:
             out[k] = _bool(out[k])
     for k in ("duration_minutes", "remind_before_minutes", "hour"):
@@ -143,6 +201,19 @@ def normalize(d: dict) -> dict:
     if "item_numbers" in out:
         vals = out["item_numbers"] if isinstance(out["item_numbers"], list) else [out["item_numbers"]]
         out["item_numbers"] = [n for n in (_int(x) for x in vals) if n is not None]
+    if "amount" in out:
+        out["amount"] = _num(out["amount"])
+        if out["amount"] is None:
+            out.pop("amount")
+    if "txns" in out:
+        out["txns"] = _txns(out["txns"])
+    if "txn_ids" in out:
+        vals = out["txn_ids"] if isinstance(out["txn_ids"], list) else [out["txn_ids"]]
+        out["txn_ids"] = [n for n in (_int(str(x).lstrip("#")) for x in vals) if n is not None]
+    if out.get("kind") not in ("expense", "income"):
+        out.pop("kind", None)
+    if out.get("period") not in PERIODS:
+        out.pop("period", None)
     if out.get("recur") not in RECURS:
         out["recur"] = "none"
     if out.get("intent") not in INTENTS:

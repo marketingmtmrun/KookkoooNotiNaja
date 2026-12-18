@@ -21,6 +21,7 @@ from dateutil.relativedelta import relativedelta
 
 from .config import Settings
 from .db import DB, from_db, to_db
+from .finance import FinanceMixin
 from . import timecheck
 from .line import image_msg, text_msg
 from .users import Users, Vault
@@ -50,6 +51,11 @@ HELP = """เบ๊จมช่วยได้ตามนี้ พิมพ์
 • "เพิ่ม นม ไข่ ขนมปัง ในลิสต์ซื้อของ" → "ขอดูลิสต์ซื้อของ" → "ติ๊กข้อ 2"
 • "จดไว้ว่า โค้ดส่วนลดเดือนนี้ AROI12" → "หาโน้ตเรื่องโค้ด"
 
+💰 รายรับรายจ่าย
+• "ข้าวเที่ยง 80" | "กาแฟ 65 ข้าวมันไก่ 50" | "ได้ค่าคอม 1,500"
+• "สรุปรายจ่ายเดือนนี้" | "วันนี้จ่ายอะไรบ้าง" | "ลบรายการล่าสุด" | "แก้รายการล่าสุดเป็น 90"
+• "ตั้งงบเดือนนี้ 20000" | "ขอไฟล์รายรับรายจ่ายเดือนนี้" (เปิดใน Excel ได้)
+
 📎 ไฟล์ / รูป
 • ส่งไฟล์หรือรูปเข้ามา ผมเก็บลง Google Drive ให้
 • "ขอไฟล์ใบเสนอราคา" / "เปิดคลังไฟล์"
@@ -72,7 +78,7 @@ HELP_ADMIN = """
 
 HELP_BUTTONS = [("วันนี้มีอะไรบ้าง", "say:วันนี้มีอะไรบ้าง"), ("ดูเช็กลิสต์", "say:ขอดูเช็กลิสต์"),
                 ("เตือนที่รออยู่", "say:มีเตือนอะไรบ้าง"), ("เปิดคลังไฟล์", "say:เปิดคลังไฟล์"),
-                ("สถานะ", "say:สถานะ")]
+                ("สรุปรายจ่ายเดือนนี้", "say:สรุปรายรับรายจ่ายเดือนนี้"), ("สถานะ", "say:สถานะ")]
 
 WELCOME = f"สวัสดีครับ ผม{BOT_NAME} ผู้ช่วยส่วนตัวในไลน์ 🙌\n\n" + HELP
 
@@ -112,7 +118,7 @@ def advance(due_local: datetime, recur: str, anchor_day: int | None = None) -> d
     return naive.replace(tzinfo=due_local.tzinfo)
 
 
-class Assistant:
+class Assistant(FinanceMixin):
     def __init__(self, settings: Settings, db: DB, line, nlu, google=None,
                  clock: Callable[[], datetime] | None = None,
                  google_factory: Callable[[str], Any] | None = None,
@@ -1278,6 +1284,8 @@ class Assistant:
                 msgs = [text_msg("ทิ้งร่างแล้วครับ")]
             elif kind == "delevent":
                 msgs = self._delete_event(":".join(parts[1:]))
+            elif kind == "txdel":
+                msgs = self._txn_delete_ids([int(x) for x in parts[1].split(",") if x.isdigit()])
             elif kind == "keep":
                 msgs = [text_msg("โอเคครับ ไม่ลบ")]
             elif kind == "sendfile":
