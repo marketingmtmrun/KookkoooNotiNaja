@@ -83,7 +83,11 @@ CREATE TABLE IF NOT EXISTS transactions (
   category TEXT NOT NULL DEFAULT 'อื่นๆ',
   note TEXT NOT NULL DEFAULT '',
   occurred_on TEXT NOT NULL,                           -- วันที่ local YYYY-MM-DD
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  method TEXT NOT NULL DEFAULT '',                     -- วิธีการจ่าย/บัญชี เช่น KBANK, บัตรเครดิต KTC
+  status TEXT NOT NULL DEFAULT 'ชำระแล้ว',             -- ชำระแล้ว | รอชำระ
+  sheet_tab TEXT,                                      -- แท็บ/แถวในชีต Google ที่ลงไว้ (ว่าง = ยังไม่ได้ลงชีต)
+  sheet_row INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_txn_day ON transactions(occurred_on);
 CREATE TABLE IF NOT EXISTS export_tokens (
@@ -127,7 +131,16 @@ class DB:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.commit()
+
+    def _migrate(self) -> None:
+        """ฐานข้อมูลที่สร้างจากเวอร์ชันก่อนยังไม่มีคอลัมน์วิธีจ่าย/สถานะ/ชีต -> เติมให้ (ข้อมูลเดิมไม่หาย)"""
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(transactions)").fetchall()}
+        for col, ddl in (("method", "TEXT NOT NULL DEFAULT ''"), ("status", "TEXT NOT NULL DEFAULT 'ชำระแล้ว'"),
+                         ("sheet_tab", "TEXT"), ("sheet_row", "INTEGER")):
+            if col not in have:
+                self.conn.execute(f"ALTER TABLE transactions ADD COLUMN {col} {ddl}")
 
     # ---- helpers -------------------------------------------------------
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:

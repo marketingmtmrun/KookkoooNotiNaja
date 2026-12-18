@@ -60,11 +60,16 @@ TOOL = {
                          "amount": {"type": "number", "description": "ยอดเป็นบาท (ตัวเลขล้วน เช่น 1500 หรือ 80.5)"},
                          "category": {"type": "string"},
                          "note": {"type": "string", "description": "รายละเอียดสั้นๆ เช่น ข้าวมันไก่"},
-                         "date": {"type": "string", "description": "วันที่เกิดรายการ YYYY-MM-DD (ไม่ระบุ=วันนี้)"}},
+                         "date": {"type": "string", "description": "วันที่เกิดรายการ YYYY-MM-DD (ไม่ระบุ=วันนี้)"},
+                         "method": {"type": "string", "description": "วิธีจ่าย/บัญชี/บัตรที่ผู้ใช้บอก เช่น KBANK, บัตรเครดิต KTC (ไม่บอก=ไม่ใส่)"},
+                         "status": {"type": "string", "enum": ["paid", "pending"],
+                                    "description": "pending เมื่อผู้ใช้บอกว่ายังไม่จ่าย/รอชำระ/ค้างจ่าย (ไม่บอก=ไม่ใส่)"}},
                          "required": ["kind", "amount"]}},
             "amount": {"type": "number", "description": "txn_edit/budget_set: ยอดเป็นบาท (ตัวเลขล้วน)"},
             "kind": {"type": "string", "enum": ["expense", "income"], "description": "txn_edit: เปลี่ยนประเภท"},
             "category": {"type": "string", "description": "txn_edit: หมวดใหม่"},
+            "method": {"type": "string", "description": "txn_edit: วิธีจ่าย/บัญชี/บัตรใหม่"},
+            "status": {"type": "string", "enum": ["paid", "pending"], "description": "txn_edit: เปลี่ยนสถานะ ชำระแล้ว(paid)/รอชำระ(pending)"},
             "note": {"type": "string", "description": "txn_edit: รายละเอียดใหม่"},
             "date": {"type": "string", "description": "YYYY-MM-DD: txn_edit=วันที่ใหม่ | txn_summary/list/export=ดูเฉพาะวันนั้น"},
             "period": {"type": "string", "enum": PERIODS, "description": "ช่วงเวลาของ txn_list/txn_summary/txn_export"},
@@ -107,6 +112,7 @@ SYSTEM = """คุณคือ "สมองแปลความ" ของผ�
   ใส่ทุกยอดใน txns (1 ยอด = 1 รายการ) ถ้าไม่บอกว่าเป็นรายรับให้ถือเป็นรายจ่าย (expense) | รายรับ (income) = ได้รับ/รายได้/เงินเดือน/ค่าคอม/ขายได้/โอนเข้า/ลูกค้าจ่าย
   ยอด: "1.5k"/"พันห้า"=1500 | "สองร้อย"=200 | "2พัน"=2000 | "80.5"=80.5 ใส่เป็นตัวเลขล้วนหน่วยบาท ห้ามเดายอดที่ไม่ได้บอก (ไม่มียอด = ask_clarify)
   category เลือกจากรายการนี้เป็นหลัก — รายจ่าย: อาหาร (รวมเครื่องดื่ม/กาแฟ/ขนม), เดินทาง (น้ำมัน/แท็กซี่/ค่าทางด่วน), ช้อปปิ้ง, บิล/สาธารณูปโภค (ค่าไฟ/น้ำ/เน็ต/โทรศัพท์), ที่พัก (ค่าเช่า/ค่าห้อง), สุขภาพ, บันเทิง, ครอบครัว/ลูก, งาน/ธุรกิจ, อื่นๆ | รายรับ: เงินเดือน, ค่าคอม/ค่าจ้าง, ขายของ, อื่นๆ (ใช้หมวดของผู้ใช้เองได้ถ้าเขาระบุชัด)
+  method = วิธีจ่าย/บัญชี/บัตรที่ผู้ใช้พูดถึง เช่น "บัตร KTC" "โอน KBANK" "เงินสด" (ถ้าบริบทมีรายการวิธีการจ่ายของชีต ให้เลือกชื่อที่ตรงที่สุดจากรายการนั้น) | status=pending ถ้าบอกว่ายังไม่จ่าย/รอชำระ/ค้างจ่าย
   note = รายละเอียดสั้นๆ ตามที่ผู้ใช้พิมพ์ | date = YYYY-MM-DD ถ้าบอกว่า เมื่อวาน/วันที่ 5/วันจันทร์ที่แล้ว (ไม่บอก = ไม่ต้องใส่)
   ข้อความ "เตือน/ลงปฏิทิน ... จ่ายค่า..." คือ add_reminder/add_event ไม่ใช่ txn_add (เป็นการสั่งให้เตือน ไม่ใช่การบันทึกว่าจ่ายแล้ว)
 - "ดูรายการรับจ่าย/วันนี้จ่ายอะไรบ้าง" = txn_list (period) | "สรุปรายรับรายจ่าย/เดือนนี้ใช้ไปเท่าไหร่/จ่ายอะไรเยอะสุด/เหลือเท่าไหร่" = txn_summary (period; ไม่ระบุ=month)
@@ -165,7 +171,9 @@ def _txns(v) -> list[dict]:
         amt = _num(x.get("amount"))
         item = {"kind": "income" if str(x.get("kind", "")).lower() == "income" else "expense", "amount": amt,
                 "category": str(x.get("category") or "").strip(), "note": str(x.get("note") or "").strip(),
-                "date": str(x.get("date") or "").strip()}
+                "date": str(x.get("date") or "").strip(),
+                "method": str(x.get("method") or "").strip(),
+                "status": "pending" if str(x.get("status") or "").strip().lower() == "pending" else ""}
         out.append(item)  # amount=None ก็เก็บไว้ ให้ฝั่งบันทึกนับเป็นรายการที่ยอดไม่ชัดแล้วถามกลับ
     return out
 
@@ -182,7 +190,7 @@ def normalize(d: dict) -> dict:
     """กันกรณี Claude ส่งชนิดข้อมูลเพี้ยน (เช่น "true" เป็นข้อความ, เลขเป็นสตริง, ลิสต์เป็นสตริงเดี่ยว)"""
     out = dict(d)
     for k in ("title", "when", "end", "location", "list_name", "text", "new_name", "reply", "range_start", "range_end",
-              "category", "note", "date"):
+              "category", "note", "date", "method"):
         if k in out and out[k] is not None:
             out[k] = str(out[k]).strip()
     for k in ("must_not_miss", "all_day", "done", "enabled", "last_txn"):
@@ -210,6 +218,8 @@ def normalize(d: dict) -> dict:
     if "txn_ids" in out:
         vals = out["txn_ids"] if isinstance(out["txn_ids"], list) else [out["txn_ids"]]
         out["txn_ids"] = [n for n in (_int(str(x).lstrip("#")) for x in vals) if n is not None]
+    if out.get("status") not in ("paid", "pending"):
+        out.pop("status", None)
     if out.get("kind") not in ("expense", "income"):
         out.pop("kind", None)
     if out.get("period") not in PERIODS:

@@ -91,6 +91,14 @@ def norm_cat(cat) -> str:
     return c[:24] if c else "อื่นๆ"
 
 
+def norm_method(v) -> str:
+    return re.sub(r"\s+", " ", str(v or "")).strip()[:30]
+
+
+def norm_status(v) -> str:
+    return "รอชำระ" if str(v or "").strip().lower() in ("pending", "unpaid", "รอชำระ", "ค้างชำระ") else "ชำระแล้ว"
+
+
 def _emoji(cat: str, kind: str) -> str:
     return CAT_EMOJI.get(cat, "🏷️")
 
@@ -123,7 +131,8 @@ class FinanceMixin:
         raw = d.get("txns") or []
         if not raw and d.get("amount") is not None:
             raw = [{"kind": d.get("kind"), "amount": d.get("amount"), "category": d.get("category"),
-                    "note": d.get("note") or d.get("title"), "date": d.get("date")}]
+                    "note": d.get("note") or d.get("title"), "date": d.get("date"),
+                    "method": d.get("method"), "status": d.get("status")}]
         items, bad = [], 0
         for r in raw[:MAX_ITEMS]:
             if not isinstance(r, dict):
@@ -135,7 +144,8 @@ class FinanceMixin:
                 continue
             kind = "income" if str(r.get("kind") or "").lower() == "income" else "expense"
             items.append({"kind": kind, "amount": sat, "category": norm_cat(r.get("category")),
-                          "note": str(r.get("note") or "").strip()[:100], "date": parse_date(r.get("date"))})
+                          "note": str(r.get("note") or "").strip()[:100], "date": parse_date(r.get("date")),
+                          "method": norm_method(r.get("method")), "status": norm_status(r.get("status"))})
         return items, bad + max(0, len(raw) - MAX_ITEMS)
 
     def _line(self, r, today: date, with_id: bool = True) -> str:
@@ -144,7 +154,8 @@ class FinanceMixin:
         label = (f"#{r['id']} " if with_id else "") + f"{_emoji(r['category'], r['kind'])} {r['category']}"
         if r["note"]:
             label += f" · {r['note']}"
-        return f"{label} {sign}{fmt_baht(r['amount'])} ({fmt_day(day, today)})"
+        extra = (f" 💳{r['method']}" if r["method"] else "") + (" ⏳รอชำระ" if r["status"] == "รอชำระ" else "")
+        return f"{label} {sign}{fmt_baht(r['amount'])}{extra} ({fmt_day(day, today)})"
 
     def i_txn_add(self, d: dict) -> list[dict]:
         items, bad = self._clean_items(d)
@@ -165,11 +176,14 @@ class FinanceMixin:
                 return [text_msg("วันที่ยังมาไม่ถึงครับ บอกวันที่ที่เกิดรายการจริงนะครับ (ไม่ระบุ = วันนี้)")]
             if i["date"].year < today.year - 20:
                 return self._clarify("วันที่ดูไม่ถูกต้องครับ รายการนี้เกิดวันไหนครับ?")
+        notes = self._fit_items(items)
         ids = []
         for i in items:
             ids.append(self.db.x(
-                "INSERT INTO transactions(kind,amount,category,note,occurred_on,created_at) VALUES(?,?,?,?,?,?)",
-                (i["kind"], i["amount"], i["category"], i["note"], i["date"].isoformat(), to_db(self.now()))))
+                "INSERT INTO transactions(kind,amount,category,note,occurred_on,created_at,method,status) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (i["kind"], i["amount"], i["category"], i["note"], i["date"].isoformat(), to_db(self.now()),
+                 i["method"], i["status"])))
         rows = [self.db.one("SELECT * FROM transactions WHERE id=?", (i,)) for i in ids]
 
         if len(rows) == 1:
@@ -192,6 +206,8 @@ class FinanceMixin:
                 lines.append(f"📅 {fmt_day(day, today)}: " + " · ".join(tot) + " บาท")
         if any(r["kind"] == "expense" and r["occurred_on"][:7] == today.isoformat()[:7] for r in rows):
             lines.append(self._budget_line(today))
+        lines += notes
+        lines += self._sheet_push(ids)
         lines = [ln for ln in lines if ln]
         btns = [("↩️ ยกเลิก", "txdel:" + ",".join(str(i) for i in ids)),
                 ("สรุปวันนี้", "say:สรุปรายรับรายจ่ายวันนี้"), ("สรุปเดือนนี้", "say:สรุปรายรับรายจ่ายเดือนนี้")]
@@ -345,17 +361,20 @@ class FinanceMixin:
 
     def _txn_delete_ids(self, ids: list[int]) -> list[dict]:
         today = self._today()
-        gone, done = [], []
+        gone, done, sheet_notes = [], [], []
         for i in ids[:MAX_ITEMS]:
             r = self.db.one("SELECT * FROM transactions WHERE id=?", (i,))
             if not r:
                 gone.append(i)
                 continue
+            note = self._sheet_remove(r)
             self.db.x("DELETE FROM transactions WHERE id=?", (i,))
             done.append(self._line(r, today, with_id=False))
+            if note:
+                sheet_notes.append(note)
         if not done:
             return [text_msg("รายการนี้ถูกลบไปแล้วครับ")]
-        return [text_msg("🗑️ ลบแล้ว\n" + "\n".join(done))]
+        return [text_msg("🗑️ ลบแล้ว\n" + "\n".join(done) + ("\n" + "\n".join(dict.fromkeys(sheet_notes)) if sheet_notes else ""))]
 
     def i_txn_edit(self, d: dict) -> list[dict]:
         rows, msg = self._txn_ids_from(d)
@@ -373,6 +392,10 @@ class FinanceMixin:
             sets["amount"] = sat
         if d.get("category"):
             sets["category"] = norm_cat(d["category"])
+        if d.get("method"):
+            sets["method"] = norm_method(d["method"])
+        if d.get("status"):
+            sets["status"] = norm_status(d["status"])
         if d.get("note") is not None and str(d.get("note")).strip():
             sets["note"] = str(d["note"]).strip()[:100]
         if d.get("kind") in ("income", "expense"):
@@ -383,11 +406,18 @@ class FinanceMixin:
                 return [text_msg("วันที่ยังมาไม่ถึงครับ")]
             sets["occurred_on"] = nd.isoformat()
         if not sets:
-            return self._clarify(f"จะแก้รายการ #{r['id']} เป็นอะไรครับ? เช่น ยอดใหม่ หมวด หรือรายละเอียด")
+            return self._clarify(f"จะแก้รายการ #{r['id']} เป็นอะไรครับ? เช่น ยอดใหม่ หมวด วิธีจ่าย หรือรายละเอียด")
+        probe = {"kind": sets.get("kind", r["kind"]), "category": sets.get("category", r["category"]),
+                 "method": sets.get("method", r["method"])}
+        fixed = self._fit_items([probe])
+        sets["category"], sets["method"] = probe["category"], probe["method"]
         cols = ", ".join(f"{k}=?" for k in sets)
         self.db.x(f"UPDATE transactions SET {cols} WHERE id=?", (*sets.values(), r["id"]))
         new = self.db.one("SELECT * FROM transactions WHERE id=?", (r["id"],))
-        return [text_msg("✏️ แก้แล้ว\n" + self._line(new, self._today()), [("↩️ ลบรายการนี้", f"txdel:{r['id']}")])]
+        lines = ["✏️ แก้แล้ว", self._line(new, self._today())] + fixed
+        if new["sheet_tab"] or self._sheet_id():
+            lines += self._sheet_update(new)
+        return [text_msg("\n".join(lines), [("↩️ ลบรายการนี้", f"txdel:{r['id']}")])]
 
     # ================================================================
     # งบรายเดือน
@@ -459,8 +489,9 @@ class FinanceMixin:
                              "ORDER BY occurred_on, id", (r["start_date"], r["end_date"]))
             buf = io.StringIO()
             w = csv.writer(buf)
-            w.writerow(["วันที่", "ประเภท", "หมวด", "รายละเอียด", "จำนวนเงิน (บาท)", "เลขรายการ"])
+            w.writerow(["วันที่", "ประเภท", "หมวด", "รายละเอียด", "จำนวนเงิน (บาท)", "เลขรายการ", "วิธีการจ่าย", "สถานะ"])
             for x in rows:
                 w.writerow([x["occurred_on"], "รายรับ" if x["kind"] == "income" else "รายจ่าย", _csv_safe(x["category"]),
-                            _csv_safe(x["note"]), f"{x['amount'] // 100}.{x['amount'] % 100:02d}", x["id"]])
+                            _csv_safe(x["note"]), f"{x['amount'] // 100}.{x['amount'] % 100:02d}", x["id"],
+                            _csv_safe(x["method"]), x["status"]])
             return ("\ufeff" + buf.getvalue()).encode("utf-8"), r["name"]

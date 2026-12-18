@@ -22,6 +22,7 @@ from dateutil.relativedelta import relativedelta
 from .config import Settings
 from .db import DB, from_db, to_db
 from .finance import FinanceMixin
+from .sheetmixin import SHEET_URL, SheetMixin
 from . import timecheck
 from .line import image_msg, text_msg
 from .users import Users, Vault
@@ -55,6 +56,8 @@ HELP = """เบ๊จมช่วยได้ตามนี้ พิมพ์
 • "ข้าวเที่ยง 80" | "กาแฟ 65 ข้าวมันไก่ 50" | "ได้ค่าคอม 1,500"
 • "สรุปรายจ่ายเดือนนี้" | "วันนี้จ่ายอะไรบ้าง" | "ลบรายการล่าสุด" | "แก้รายการล่าสุดเป็น 90"
 • "ตั้งงบเดือนนี้ 20000" | "ขอไฟล์รายรับรายจ่ายเดือนนี้" (เปิดใน Excel ได้)
+• ระบุวิธีจ่ายได้ เช่น "กาแฟ 65 บัตร KTC" | "ค่าไฟ 1450 ยังไม่จ่าย" | "ได้เงินเดือน 25000 เข้า KBANK"
+• ลงชีต Google Sheets อัตโนมัติ: /sheet ลิงก์ชีต (เลิกด้วย /sheet off)
 
 📎 ไฟล์ / รูป
 • ส่งไฟล์หรือรูปเข้ามา ผมเก็บลง Google Drive ให้
@@ -118,7 +121,7 @@ def advance(due_local: datetime, recur: str, anchor_day: int | None = None) -> d
     return naive.replace(tzinfo=due_local.tzinfo)
 
 
-class Assistant(FinanceMixin):
+class Assistant(FinanceMixin, SheetMixin):
     def __init__(self, settings: Settings, db: DB, line, nlu, google=None,
                  clock: Callable[[], datetime] | None = None,
                  google_factory: Callable[[str], Any] | None = None,
@@ -383,6 +386,7 @@ class Assistant(FinanceMixin):
             self.line.push(owner, [text_msg(f"👋 {name or 'มีผู้ใช้ใหม่'} เข้าร่วมเบ๊จมแล้ว")])
 
     # ------------------------------------------------------------ คำสั่งจัดการ (ไม่ผ่าน NLU)
+    _SHEET_PHRASE = re.compile(r"^(เชื่อม|ผูก)\s*ชีต\s*(.*)$")
     _GOOGLE_PHRASE = re.compile(r"^(ช่วย)?เชื่อม\s*(google|กูเกิล|ปฏิทิน|drive|ไดรฟ์)", re.I)
 
     def _command(self, token: str | None, uid: str, text: str) -> bool:
@@ -402,6 +406,13 @@ class Assistant(FinanceMixin):
             return True
         if head == "/google" or self._GOOGLE_PHRASE.match(text.strip()):
             self._cmd_google(token, uid, arg.lower())
+            return True
+        if head in ("/sheet", "/ชีต"):
+            self._cmd_sheet(token, uid, arg)
+            return True
+        m = self._SHEET_PHRASE.match(text.strip())
+        if m or (SHEET_URL.search(text) and len(text.split()) == 1):
+            self._cmd_sheet(token, uid, m.group(2).strip() if m else text.strip())
             return True
         if head == "/claim":
             self._reply(token, [text_msg("ระบบผูกเจ้าของไว้แล้วครับ")], uid)
@@ -460,7 +471,8 @@ class Assistant(FinanceMixin):
     # ---- เชื่อม Google ของแต่ละคน ----
     GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
     GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
-    GOOGLE_SCOPES = ("https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/drive.file")
+    GOOGLE_SCOPES = ("https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/drive.file",
+                     "https://www.googleapis.com/auth/spreadsheets")
 
     def _cmd_google(self, token, uid, arg: str) -> None:
         row = self._row(uid)
@@ -476,11 +488,11 @@ class Assistant(FinanceMixin):
         link = f"{self.s.base_url}/g/start?s={state}"
         already = "คุณเชื่อมไว้แล้ว ถ้าต้องการเชื่อมบัญชีใหม่ กดลิงก์ด้านล่าง\n\n" if row["google_token"] else ""
         self._reply(token, [text_msg(
-            f"{already}🔗 เชื่อม Google Calendar + Drive ของคุณ\n"
+            f"{already}🔗 เชื่อม Google Calendar + Drive + Sheets ของคุณ\n"
             f"1) กดลิงก์นี้ (ใช้ได้ 15 นาที ครั้งเดียว):\n{link}\n"
             "2) เลือกบัญชี Google ของคุณ ถ้าขึ้นหน้า \"Google hasn't verified this app\" กด Advanced > Go to ... (unsafe) "
-            "แล้วติ๊กอนุญาตทั้งปฏิทินและไฟล์\n"
-            "บอทเห็นเฉพาะปฏิทินของคุณ และไฟล์/โฟลเดอร์ที่บอทสร้างเองใน Drive ของคุณเท่านั้น\n\n"
+            "แล้วติ๊กอนุญาตให้ครบทุกข้อ (ปฏิทิน ไฟล์ และสเปรดชีต)\n"
+            "บอทเห็นเฉพาะปฏิทินของคุณ ไฟล์/โฟลเดอร์ที่บอทสร้างเองใน Drive และชีตที่คุณสั่งให้ผูกด้วย /sheet เท่านั้น\n\n"
             "ไม่ต้องการแล้ว พิมพ์ /google off")], uid)
 
     def google_start(self, state: str) -> str | None:
@@ -512,7 +524,7 @@ class Assistant(FinanceMixin):
                 return False, ("Google ไม่ได้ให้สิทธิ์ถาวรมา ลองไปที่ myaccount.google.com/permissions ลบสิทธิ์ของแอปนี้ "
                                "แล้วพิมพ์ /google ใน LINE เพื่อเชื่อมใหม่")
             if not set(self.GOOGLE_SCOPES) <= granted:
-                return False, "ต้องติ๊กอนุญาตทั้งปฏิทินและไฟล์ใน Drive ให้ครบ กลับไปพิมพ์ /google ใน LINE แล้วลองใหม่"
+                return False, "ต้องติ๊กอนุญาตให้ครบทุกข้อ (ปฏิทิน ไฟล์ใน Drive และสเปรดชีต) กลับไปพิมพ์ /google ใน LINE แล้วลองใหม่"
             try:
                 self.users.set_google(uid, self.vault.seal(refresh), self.now())
             except Exception:  # noqa: BLE001
@@ -582,6 +594,9 @@ class Assistant(FinanceMixin):
             return
         pend = self._pending_ask()
         ctx = self._context()
+        fin = self._finance_ctx(text)
+        if fin:
+            ctx = (ctx + "\n" if ctx else "") + fin
         if pend:
             ctx = (ctx + "\n" if ctx else "") + (
                 f'บทสนทนาก่อนหน้า: ผู้ใช้พิมพ์ "{pend["text"]}" แล้วบอทถามกลับว่า "{pend["q"]}" '

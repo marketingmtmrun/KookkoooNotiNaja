@@ -24,6 +24,7 @@ def _locked(fn):
 SCOPES = [
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/spreadsheets",   # เขียนลงชีตรายรับรายจ่ายของผู้ใช้ (ไฟล์ที่ผู้ใช้สร้างเอง)
 ]
 
 RRULES = {
@@ -47,6 +48,7 @@ class GoogleClient:
         )
         self.cal = build("calendar", "v3", credentials=creds, cache_discovery=False)
         self.drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+        self.sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
         self.calendar_id = calendar_id
         self.tz_name = tz_name
 
@@ -124,3 +126,21 @@ class GoogleClient:
     @_locked
     def download(self, drive_id: str) -> bytes:
         return self.drive.files().get_media(fileId=drive_id).execute()
+
+    # ---- Sheets ----------------------------------------------------------
+    @_locked
+    def sheets_get(self, sheet_id: str, ranges: list[str]) -> list[list[list]]:
+        """อ่านหลายช่วงในคำขอเดียว -> [ค่าของแต่ละช่วง] (แถวท้ายๆ ที่ว่างจะไม่ถูกส่งมา)"""
+        res = self.sheets.spreadsheets().values().batchGet(
+            spreadsheetId=sheet_id, ranges=ranges, majorDimension="ROWS").execute()
+        return [vr.get("values", []) for vr in res.get("valueRanges", [])]
+
+    @_locked
+    def sheets_write(self, sheet_id: str, data: list[tuple[str, list[list]]]) -> None:
+        """เขียนค่าแบบ RAW (ข้อความที่ขึ้นต้นด้วย = จะไม่ถูกตีความเป็นสูตร) ค่า None = ไม่แตะช่องนั้น"""
+        body = {"valueInputOption": "RAW", "data": [{"range": r, "values": v} for r, v in data]}
+        self.sheets.spreadsheets().values().batchUpdate(spreadsheetId=sheet_id, body=body).execute()
+
+    @_locked
+    def sheets_clear(self, sheet_id: str, ranges: list[str]) -> None:
+        self.sheets.spreadsheets().values().batchClear(spreadsheetId=sheet_id, body={"ranges": ranges}).execute()
