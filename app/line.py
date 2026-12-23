@@ -94,3 +94,33 @@ class LineClient:
         r = requests.get(f"{API_DATA}/message/{message_id}/content", headers=self.h, timeout=60)
         r.raise_for_status()
         return r.content, r.headers.get("Content-Type", "application/octet-stream").split(";")[0]
+
+    # ---- เมนูตาราง (Rich Menu) -----------------------------------------------
+    class MenuError(Exception):
+        """ตั้งเมนูไม่ได้ ข้อความใน args[0] บอกเหตุผลให้ผู้ใช้"""
+
+    def _menu(self, method: str, url: str, **kw):
+        try:
+            r = requests.request(method, url, headers={**self.h, **kw.pop("headers", {})}, timeout=30, **kw)
+        except requests.RequestException as e:
+            raise LineClient.MenuError(f"ติดต่อ LINE ไม่ได้: {e}") from e
+        if not r.ok:
+            log.warning("LINE richmenu %s %s -> %s %s", method, url, r.status_code, r.text[:300])
+            hint = " (Channel access token ไม่ถูกต้องหรือหมดอายุ)" if r.status_code in (401, 403) else ""
+            raise LineClient.MenuError(f"LINE ตอบ {r.status_code}{hint}: {r.text[:150]}")
+        return r
+
+    def richmenu_list(self) -> list[dict]:
+        return self._menu("GET", f"{API}/richmenu/list").json().get("richmenus", [])
+
+    def richmenu_create(self, body: dict) -> str:
+        return self._menu("POST", f"{API}/richmenu", json=body).json()["richMenuId"]
+
+    def richmenu_upload(self, rich_menu_id: str, png: bytes) -> None:
+        self._menu("POST", f"{API_DATA}/richmenu/{rich_menu_id}/content", data=png, headers={"Content-Type": "image/png"})
+
+    def richmenu_set_default(self, rich_menu_id: str) -> None:
+        self._menu("POST", f"{API}/user/all/richmenu/{rich_menu_id}")
+
+    def richmenu_delete(self, rich_menu_id: str) -> None:
+        self._menu("DELETE", f"{API}/richmenu/{rich_menu_id}")

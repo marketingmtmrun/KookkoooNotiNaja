@@ -15,7 +15,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from urllib.parse import quote
 
 from . import moneycheck
-from .db import to_db
+from .db import from_db, to_db
 from .line import text_msg
 
 TH_MON = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
@@ -108,6 +108,24 @@ def _csv_safe(v: str) -> str:
     return "'" + v if v and v[0] in "=+-@\t\r" else v
 
 
+def _strip_amount(note: str, sat: int) -> str:
+    """ชื่อรายการที่มีตัวเลขยอดติดมา ("ข้าว80", "80 ข้าว", "ข้าว 1,500 บาท") ตัดตัวเลขยอดออก เหลือแต่ชื่อ
+    ตัดเฉพาะตัวเลขที่ตรงกับยอดที่บันทึกจริง (ตัวเลขอื่นอย่าง "ชั้น 2" "7-11" ไม่แตะ) และถ้าตัดแล้วว่างจะคงเดิม"""
+    thdig = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+    t = note.strip()
+    out = re.sub(r"(?<![0-9A-Za-z.,])[-+]?(\d[\d,]*(?:\.\d+)?)\s*(?:บาท|฿|บ\.|\.-)?(?![0-9A-Za-z])",
+                 lambda m: "" if _same_amount(m.group(1), sat) else m.group(0), t.translate(thdig))
+    out = re.sub(r"\s{2,}", " ", out).strip(" -:")
+    return out or t
+
+
+def _same_amount(num: str, sat: int) -> bool:
+    try:
+        return int(round(float(num.replace(",", "")) * 100)) == sat
+    except ValueError:
+        return False
+
+
 class FinanceMixin:
     # ================================================================
     # บันทึก
@@ -144,7 +162,7 @@ class FinanceMixin:
                 continue
             kind = "income" if str(r.get("kind") or "").lower() == "income" else "expense"
             items.append({"kind": kind, "amount": sat, "category": norm_cat(r.get("category")),
-                          "note": str(r.get("note") or "").strip()[:100], "date": parse_date(r.get("date")),
+                          "note": _strip_amount(str(r.get("note") or ""), sat)[:100], "date": parse_date(r.get("date")),
                           "method": norm_method(r.get("method")), "status": norm_status(r.get("status"))})
         return items, bad + max(0, len(raw) - MAX_ITEMS)
 
@@ -351,8 +369,18 @@ class FinanceMixin:
             return hits, None
         return [], "จะทำกับรายการไหนครับ? บอกเลข เช่น \"ลบ #12\" หรือ \"ลบรายการล่าสุด\""
 
+    STALE = timedelta(minutes=15)
+
     def i_txn_delete(self, d: dict) -> list[dict]:
         rows, msg = self._txn_ids_from(d)
+        if d.get("last_txn") and not d.get("txn_ids") and not msg and len(rows) == 1:
+            try:
+                age = self.now() - from_db(rows[0]["created_at"])
+            except (ValueError, TypeError):
+                age = timedelta(0)
+            if age > self.STALE:   # "ลบล่าสุด" แต่รายการนั้นไม่ได้เพิ่งบันทึก -> ให้ยืนยันก่อน กันลบของเก่าเงียบๆ
+                return [text_msg("รายการล่าสุดไม่ได้เพิ่งบันทึกนะครับ จะลบอันนี้ใช่ไหม?\n" + self._line(rows[0], self._today()),
+                                 [(f"ลบ #{rows[0]['id']}", f"txdel:{rows[0]['id']}")])]
         if msg and len(rows) > 1:
             return [text_msg(msg, [(f"ลบ #{r['id']}", f"txdel:{r['id']}") for r in rows])]
         if msg:

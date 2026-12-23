@@ -90,7 +90,7 @@ def test_clarification_answer_is_joined_with_original_request(env):
     ctx = env.nlu.seen_context[-1]
     assert "เตือนโทรหาแม่" in ctx and "ให้เตือนตอนไหนครับ" in ctx
     # ข้อความถัดไปที่ไม่เกี่ยวต้องไม่พก context เก่าไปด้วย
-    env.say("สถานะ", intent="status")
+    env.say("ขอดูโควตาหน่อยครับ", intent="status")
     assert "เตือนโทรหาแม่" not in env.nlu.seen_context[-1]
 
 

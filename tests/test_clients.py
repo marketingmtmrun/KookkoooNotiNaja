@@ -200,6 +200,29 @@ def test_eval_script_harness_with_oracle():
         "ยกเลิกนัดหมอฟัน": dict(intent="cancel_event"),
         "ลบโน้ต 3": dict(intent="note_delete"),
         "ลบข้อ 2 ออกจากลิสต์ซื้อของ": dict(intent="checklist_remove", item_numbers=[2]),
+        "ข้าวเที่ยง 80": dict(intent="txn_add", txns=[dict(kind="expense", amount=80)]),
+        "กาแฟ 65 ข้าวมันไก่ 50": dict(intent="txn_add", txns=[dict(kind="expense", amount=65), dict(kind="expense", amount=50)]),
+        "ได้ค่าคอม 1,500": dict(intent="txn_add", txns=[dict(kind="income", amount=1500)]),
+        "เมื่อวานค่าแท็กซี่ 120": dict(intent="txn_add", txns=[dict(kind="expense", amount=120, date="2026-12-14")]),
+        "ค่าห้อง 1.5k": dict(intent="txn_add", txns=[dict(kind="expense", amount=1500)]),
+        "สรุปรายจ่ายเดือนนี้": dict(intent="txn_summary", period="month"),
+        "วันนี้จ่ายอะไรบ้าง": dict(intent="txn_list"),
+        "ลบรายการล่าสุด": dict(intent="txn_delete", last_txn=True),
+        "แก้รายการล่าสุดเป็น 90": dict(intent="txn_edit", amount=90),
+        "ตั้งงบเดือนนี้ 20000": dict(intent="budget_set", amount=20000),
+        "ขอไฟล์รายจ่ายเดือนนี้": dict(intent="txn_export"),
+        "พรุ่งนี้ 9 โมง เตือนจ่ายค่าไฟ": dict(intent="add_reminder", when="2026-12-16T09:00"),
+        "กาแฟ 65 จ่ายบัตร KTC": dict(intent="txn_add", txns=[dict(kind="expense", amount=65, method="บัตรเครดิต KTC")]),
+        "ค่าไฟ 1450 ยังไม่จ่าย": dict(intent="txn_add", txns=[dict(kind="expense", amount=1450, status="pending")]),
+        "ข้าว80": dict(intent="txn_add", txns=[dict(kind="expense", amount=80)]),
+        "กาแฟ65ข้าวมันไก่50": dict(intent="txn_add", txns=[dict(kind="expense", amount=65), dict(kind="expense", amount=50)]),
+        "80 ข้าว": dict(intent="txn_add", txns=[dict(kind="expense", amount=80)]),
+        "+1500 ค่าคอม": dict(intent="txn_add", txns=[dict(kind="income", amount=1500)]),
+        "ข้าว๘๐บาทครับ": dict(intent="txn_add", txns=[dict(kind="expense", amount=80)]),
+        "พรุ่งนี้9โมงเตือนโทรหาลูกค้า": dict(intent="add_reminder", when="2026-12-16T09:00"),
+        "เตื่อนพรุ้งนี้บ่ายสองส่งงาน": dict(intent="add_reminder", when="2026-12-16T14:00"),
+        "ลิสต์ซื้อของเพิ่มนมไข่": dict(intent="checklist_add", items=["นม", "ไข่"], list_name="ซื้อของ"),
+        "note ไว้ว่า โทรหาช่าง": dict(intent="note_add", text="โทรหาช่าง"),
     }
     assert set(answers) == {t for t, _ in eval_nlu.CASES}
 
@@ -212,6 +235,6 @@ def test_eval_script_harness_with_oracle():
             return {"intent": "chitchat"}
 
     ok, n = eval_nlu.run(Oracle())
-    assert ok == n == 26
+    assert ok == n == 49
     ok, _ = eval_nlu.run(Wrong())
     assert ok == 1  # มีเคส chitchat อยู่ข้อเดียว

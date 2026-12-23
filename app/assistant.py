@@ -21,6 +21,7 @@ from dateutil.relativedelta import relativedelta
 
 from .config import Settings
 from .db import DB, from_db, to_db
+from . import richmenu, tidy
 from .finance import FinanceMixin
 from .sheetmixin import SHEET_URL, SheetMixin
 from . import timecheck
@@ -70,6 +71,11 @@ HELP = """เบ๊จมช่วยได้ตามนี้ พิมพ์
 • "วันนี้มีอะไรบ้าง" (ภาพรวมนัด+เตือน+ลิสต์) | "เลื่อนเตือนประชุมเป็นพรุ่งนี้บ่ายสอง"
 • "ยกเลิกนัดหมอฟัน" | "ลบโน้ต 3" | "ลบข้อ 2 ออกจากลิสต์ซื้อของ"
 • "สถานะ" ดูโควตาและการเชื่อมต่อ | "ปิดสรุปเช้า" / "ส่งสรุปเช้า 7 โมง"
+
+📱 ใช้ง่าย: กดเมนูตาราง 6 ช่องด้านล่างแชท (เจ้าของติดตั้งครั้งเดียวด้วย /menu)
+
+⌨️ พิมพ์ติดกัน/สั้นๆ ก็ได้ เช่น "ข้าว80" "กาแฟ65ข้าวมันไก่50" "พรุ่งนี้9โมงเตือนโทรหาลูกค้า"
+• พิมพ์แค่ตัวเลข (เช่น "80") บอทจะถามกลับ | "ผิด"/"ลบล่าสุด" = ลบอันที่เพิ่งบันทึก
 
 🔗 พิมพ์ /google เพื่อเชื่อม Google Calendar + Drive ของคุณเอง"""
 
@@ -392,6 +398,9 @@ class Assistant(FinanceMixin, SheetMixin):
     def _command(self, token: str | None, uid: str, text: str) -> bool:
         parts = text.strip().split(None, 1)
         head = parts[0].lower() if parts else ""
+        m0 = re.fullmatch(r"(/[a-z]+)(\d+)", head)      # "/remove2" พิมพ์ติดกัน -> "/remove 2"
+        if m0 and m0.group(1) in ("/remove", "/join", "/invite", "/users", "/sheet", "/google"):
+            head, parts = m0.group(1), [m0.group(1), (m0.group(2) + (" " + parts[1] if len(parts) == 2 else ""))]
         arg = parts[1].strip() if len(parts) == 2 else ""
         owner = self._is_owner(uid)
         if head in ("/invite", "/users", "/remove"):
@@ -413,6 +422,12 @@ class Assistant(FinanceMixin, SheetMixin):
         m = self._SHEET_PHRASE.match(text.strip())
         if m or (SHEET_URL.search(text) and len(text.split()) == 1):
             self._cmd_sheet(token, uid, m.group(2).strip() if m else text.strip())
+            return True
+        if head in ("/menu", "/เมนู"):
+            if not owner:
+                self._reply(token, [text_msg("คำสั่งนี้ใช้ได้เฉพาะเจ้าของครับ (เมนูตารางที่ติดตั้งแล้วทุกคนเห็นเหมือนกัน)")], uid)
+            else:
+                self._cmd_menu(token, uid, arg)
             return True
         if head == "/claim":
             self._reply(token, [text_msg("ระบบผูกเจ้าของไว้แล้วครับ")], uid)
@@ -564,7 +579,38 @@ class Assistant(FinanceMixin, SheetMixin):
                              GROUP BY c.id ORDER BY c.id""")
         if lists:
             lines.append("เช็กลิสต์ที่มี: " + ", ".join(f"{r['name']} (ค้าง {r['open_n'] or 0})" for r in lists))
+        lines += self._recent_actions()
         return "\n".join(lines)
+
+    RECENT = timedelta(minutes=15)
+
+    def _recent_actions(self) -> list[str]:
+        """สิ่งที่บอทเพิ่งบันทึก/ตั้งให้ใน 15 นาทีล่าสุด เพื่อให้คำสั้นๆ อย่าง "ผิด/ลบ/ยกเลิก/แก้เป็น 90" รู้ว่าหมายถึงอะไร"""
+        now = self.now()
+        found: list[tuple[datetime, str]] = []
+
+        def recent(raw) -> datetime | None:
+            try:
+                at = from_db(raw)
+            except (ValueError, TypeError):
+                return None
+            return at if now - at <= self.RECENT else None
+
+        t = self.db.one("SELECT * FROM transactions ORDER BY id DESC LIMIT 1")
+        if t and recent(t["created_at"]):
+            what = f" ({t['note']})" if t["note"] else f" (หมวด {t['category']})"
+            found.append((recent(t["created_at"]),
+                          f"รายการรับจ่าย #{t['id']}: {'รายรับ' if t['kind'] == 'income' else 'รายจ่าย'} "
+                          f"{t['amount'] / 100:g} บาท{what} [ถ้าสั่งลบ/แก้ → txn_delete/txn_edit ใส่ last_txn=true]"))
+        r = self.db.one("SELECT * FROM reminders WHERE status='pending' ORDER BY id DESC LIMIT 1")
+        if r and recent(r["created_at"]):
+            found.append((recent(r["created_at"]),
+                          f"เตือน \"{r['title']}\" [ถ้าสั่งยกเลิก/เลื่อน → cancel_reminder/reschedule_reminder keywords=\"{r['title']}\"]"))
+        if not found:
+            return []
+        found.sort(key=lambda x: x[0], reverse=True)
+        return ["สิ่งที่บอทเพิ่งทำให้ (ใหม่สุดก่อน): " + " | ".join(x[1] for x in found[:2]),
+                "ถ้าผู้ใช้พิมพ์สั้นๆ ว่า ผิด/ไม่ใช่/ลบ/ยกเลิก/ไม่เอา/แก้เป็น X โดยไม่บอกว่าอะไร ให้หมายถึงสิ่งที่เพิ่งทำให้อันแรก"]
 
     ASK_TTL = timedelta(minutes=10)
 
@@ -585,15 +631,40 @@ class Assistant(FinanceMixin, SheetMixin):
         self._tl.ask = question
         return [text_msg(question)]
 
+    def _shortcut(self, text: str) -> list[dict] | None:
+        """ทางลัดไม่ผ่าน Claude: คำสั้นๆ ชัดเจน, และข้อความที่มีแต่ยอดเงิน (ถามกลับพร้อมปุ่ม)"""
+        d = tidy.quick(text, self.now_local())
+        if d:
+            return getattr(self, f"i_{d['intent']}")(d)
+        got = tidy.bare_amount(text)
+        if got:
+            amt, sign = got
+            q = f"{amt} บาทนี้คืออะไรครับ? กดปุ่ม หรือพิมพ์ชื่อรายการต่อได้เลย เช่น \"ข้าว\""
+            self._tl.ask = q
+            self.db.kv_set("pending_ask", json.dumps({"text": text.strip(), "q": q, "at": to_db(self.now())}))
+            btns = [(f"จ่าย {amt}", f"say:จ่าย {amt}"), (f"ได้รับ {amt}", f"say:ได้รับ {amt}")]
+            return [text_msg(q, btns[::-1] if sign == "+" else btns)]
+        return None
+
     def _on_text(self, token: str, uid: str, text: str) -> None:
+        text = tidy.clean(text)
         if not text:
             return
         if self._command(token, uid, text):
             return
+        pend = self._pending_ask()
+        if not pend:
+            msgs = self._shortcut(text)
+            if msgs is not None:          # คำสั้นๆ ที่ความหมายชัด: ตอบเลย ไม่เรียก Claude
+                self._reply(token, msgs, uid)
+                return
         if self._over_limit(token, uid):
             return
-        pend = self._pending_ask()
         ctx = self._context()
+        sp = tidy.spaced(text)
+        if sp != text.strip():
+            ctx = (ctx + "\n" if ctx else "") + f'ผู้ใช้พิมพ์ติดกัน ข้อความที่แบ่งคำให้แล้ว: "{sp}"'
+
         fin = self._finance_ctx(text)
         if fin:
             ctx = (ctx + "\n" if ctx else "") + fin
@@ -1301,6 +1372,8 @@ class Assistant(FinanceMixin, SheetMixin):
                 msgs = self._delete_event(":".join(parts[1:]))
             elif kind == "txdel":
                 msgs = self._txn_delete_ids([int(x) for x in parts[1].split(",") if x.isdigit()])
+            elif kind == "menu":
+                msgs = self._menu_page(parts[1] if len(parts) > 1 else "help")
             elif kind == "keep":
                 msgs = [text_msg("โอเคครับ ไม่ลบ")]
             elif kind == "sendfile":
@@ -1312,6 +1385,34 @@ class Assistant(FinanceMixin, SheetMixin):
             log.exception("postback ผิดพลาด: %s", data)
             msgs = [text_msg("ขอโทษครับ ทำรายการนี้ไม่สำเร็จ")]
         self._reply(token, msgs, uid)
+
+    def _menu_page(self, key: str) -> list[dict]:
+        """กดช่องในเมนูตาราง: หน้าแนะนำสั้นๆ + ปุ่มลัด (ช่อง "สรุป" แสดงตารางวันนี้ให้เลย)"""
+        if key == "today":
+            return (self.i_agenda({}) + [text_msg("ดูอย่างอื่นต่อ กดได้เลยครับ", richmenu.TODAY_BUTTONS)])[:5]
+        if key == "help":
+            text, buttons = richmenu.GUIDES["help"]
+            return [text_msg(HELP), text_msg(text, buttons)]
+        g = richmenu.GUIDES.get(key)
+        if not g:
+            return [text_msg("ไม่รู้จักช่องนี้ครับ พิมพ์ \"ช่วยด้วย\" ดูคำสั่งทั้งหมดได้")]
+        return [text_msg(g[0], g[1])]
+
+    def _cmd_menu(self, token, uid, arg: str) -> None:
+        off = arg.lower() in ("off", "ปิด", "ลบ")
+        try:
+            if off:
+                msg = f"ปิดเมนูตารางแล้ว ({richmenu.uninstall(self.line)} อัน)"
+            elif not richmenu.IMAGE.exists():
+                msg = "ไม่พบไฟล์รูปเมนู app/assets/richmenu.png ครับ ตรวจว่าอัปโหลดโฟลเดอร์ assets ขึ้น GitHub ครบ"
+            else:
+                richmenu.install(self.line)
+                msg = ("✅ ติดตั้งเมนูตาราง 6 ช่องแล้วครับ\n"
+                       "ออกจากแชทนี้แล้วเข้าใหม่ จะเห็นเมนูอยู่ด้านล่าง (ถ้ายังไม่ขึ้นรอสักครู่) | ปิดเมนู: /menu off")
+        except Exception as e:  # noqa: BLE001
+            log.warning("ตั้งเมนูตารางไม่สำเร็จ: %s", e)
+            msg = f"ตั้งเมนูตารางไม่สำเร็จครับ: {e}"
+        self._reply(token, [text_msg(msg)], uid)
 
     def _ack(self, rid: int) -> dict:
         r = self.db.one("SELECT * FROM reminders WHERE id=?", (rid,))

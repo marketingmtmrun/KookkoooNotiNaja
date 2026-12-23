@@ -45,6 +45,31 @@ CASES = [
     ("ยกเลิกนัดหมอฟัน", lambda d: d["intent"] == "cancel_event"),
     ("ลบโน้ต 3", lambda d: d["intent"] == "note_delete"),
     ("ลบข้อ 2 ออกจากลิสต์ซื้อของ", lambda d: d["intent"] == "checklist_remove" and d.get("item_numbers") == [2]),
+    # ---- รายรับรายจ่าย
+    ("ข้าวเที่ยง 80", lambda d: d["intent"] == "txn_add" and [t.get("amount") for t in d.get("txns", [])] == [80] and d["txns"][0]["kind"] == "expense"),
+    ("กาแฟ 65 ข้าวมันไก่ 50", lambda d: d["intent"] == "txn_add" and sorted(t.get("amount") for t in d.get("txns", [])) == [50, 65]),
+    ("ได้ค่าคอม 1,500", lambda d: d["intent"] == "txn_add" and d["txns"][0]["kind"] == "income" and d["txns"][0]["amount"] == 1500),
+    ("เมื่อวานค่าแท็กซี่ 120", lambda d: d["intent"] == "txn_add" and d["txns"][0]["amount"] == 120 and str(d["txns"][0].get("date", "")).startswith("2026-12-14")),
+    ("ค่าห้อง 1.5k", lambda d: d["intent"] == "txn_add" and d["txns"][0]["amount"] == 1500),
+    ("สรุปรายจ่ายเดือนนี้", lambda d: d["intent"] == "txn_summary" and d.get("period", "month") == "month"),
+    ("วันนี้จ่ายอะไรบ้าง", lambda d: d["intent"] in ("txn_list", "txn_summary")),
+    ("ลบรายการล่าสุด", lambda d: d["intent"] == "txn_delete" and d.get("last_txn") is True),
+    ("แก้รายการล่าสุดเป็น 90", lambda d: d["intent"] == "txn_edit" and d.get("amount") == 90),
+    ("ตั้งงบเดือนนี้ 20000", lambda d: d["intent"] == "budget_set" and d.get("amount") == 20000),
+    ("ขอไฟล์รายจ่ายเดือนนี้", lambda d: d["intent"] == "txn_export"),
+    ("พรุ่งนี้ 9 โมง เตือนจ่ายค่าไฟ", lambda d: d["intent"] == "add_reminder"),
+    ("กาแฟ 65 จ่ายบัตร KTC", lambda d: d["intent"] == "txn_add" and "KTC" in d["txns"][0].get("method", "").upper()),
+    ("ค่าไฟ 1450 ยังไม่จ่าย", lambda d: d["intent"] == "txn_add" and d["txns"][0].get("status") == "pending"),
+    # พิมพ์ติดกัน/สั้น/ไม่เป๊ะ
+    ("ข้าว80", lambda d: d["intent"] == "txn_add" and d["txns"][0]["amount"] == 80 and d["txns"][0]["kind"] == "expense"),
+    ("กาแฟ65ข้าวมันไก่50", lambda d: d["intent"] == "txn_add" and sorted(t["amount"] for t in d["txns"]) == [50, 65]),
+    ("80 ข้าว", lambda d: d["intent"] == "txn_add" and d["txns"][0]["amount"] == 80),
+    ("+1500 ค่าคอม", lambda d: d["intent"] == "txn_add" and d["txns"][0]["kind"] == "income" and d["txns"][0]["amount"] == 1500),
+    ("ข้าว๘๐บาทครับ", lambda d: d["intent"] == "txn_add" and d["txns"][0]["amount"] == 80),
+    ("พรุ่งนี้9โมงเตือนโทรหาลูกค้า", lambda d: d["intent"] == "add_reminder" and str(d.get("when", "")).startswith("2026-12-16T09:00")),
+    ("เตื่อนพรุ้งนี้บ่ายสองส่งงาน", lambda d: d["intent"] == "add_reminder" and str(d.get("when", "")).startswith("2026-12-16T14:00")),
+    ("ลิสต์ซื้อของเพิ่มนมไข่", lambda d: d["intent"] == "checklist_add" and len(d.get("items", [])) == 2),
+    ("note ไว้ว่า โทรหาช่าง", lambda d: d["intent"] == "note_add"),
 ]
 
 

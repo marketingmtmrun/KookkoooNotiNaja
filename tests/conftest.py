@@ -78,6 +78,34 @@ class FakeLine:
     def get_content(self, mid):
         return self.content[mid]
 
+    # เมนูตาราง (จำลอง)
+    class MenuError(Exception):
+        pass
+
+    menus: dict = None
+    default_menu = None
+    menu_fail = None
+
+    def richmenu_list(self):
+        if self.menu_fail:
+            raise FakeLine.MenuError(self.menu_fail)
+        return [{"richMenuId": k, "name": v["body"]["name"]} for k, v in (self.menus or {}).items()]
+
+    def richmenu_create(self, body):
+        self.menus = self.menus if self.menus is not None else {}
+        rid = f"richmenu-{len(self.menus) + 1}"
+        self.menus[rid] = {"body": body, "png": None}
+        return rid
+
+    def richmenu_upload(self, rid, png):
+        self.menus[rid]["png"] = png
+
+    def richmenu_set_default(self, rid):
+        self.default_menu = rid
+
+    def richmenu_delete(self, rid):
+        self.menus.pop(rid, None)
+
     # ตัวช่วยอ่านผล
     def last_reply_text(self):
         return "\n".join(m.get("text", "") for m in self.replies[-1][1])
